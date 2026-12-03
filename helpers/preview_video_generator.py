@@ -29,6 +29,9 @@ class PreviewVideoGenerator:
         self.scene_name = scene_name
         self.use_vaapi = use_vaapi
         self.vaapi_device = vaapi_device
+        # Decode on the GPU as well until a clip of this video fails that way
+        self.hw_decode = ffmpeg_utils.h264_hw_decode_args(
+            bool(use_vaapi) and bool(vaapi_device), vaapi_device) is not None
 
     def get_video_duration(self):
         return ffmpeg_utils.probe_duration(self.filename)
@@ -57,9 +60,10 @@ class PreviewVideoGenerator:
         except RuntimeError:
             return [(0, min(video_duration, self.num_clips * self.clip_length))]
 
-    def _clip_command(self, start_time, length, clip_file):
+    def _clip_command(self, start_time, length, clip_file, hw_decode=False):
         use_vaapi = bool(self.use_vaapi) and bool(self.vaapi_device)
-        input_opts, output_opts = ffmpeg_utils.h264_encode_args(use_vaapi, self.vaapi_device, width=640)
+        encode_args = ffmpeg_utils.h264_hw_decode_args if hw_decode else ffmpeg_utils.h264_encode_args
+        input_opts, output_opts = encode_args(use_vaapi, self.vaapi_device, width=640)
         audio_args = ['-c:a', 'aac', '-b:a', '192k'] if self.include_audio else ['-an']
         # -t goes BEFORE -i so it limits the input: as an output option the decoder
         # keeps running past the clip, hwupload's surface pool overflows and
@@ -76,6 +80,15 @@ class PreviewVideoGenerator:
 
         def extract_clip(i, start_time, length):
             clip_file = os.path.join(self.temp_dir, f"clip_{i:03d}.mp4")
+            if self.hw_decode:
+                try:
+                    ffmpeg_utils.run(self._clip_command(start_time, length, clip_file, hw_decode=True), timeout=300)
+                    return clip_file if os.path.exists(clip_file) else None
+                except Exception:
+                    # The GPU cannot decode this video — CPU decode for the rest of it
+                    self.hw_decode = False
+                    if os.path.exists(clip_file):
+                        os.unlink(clip_file)
             try:
                 ffmpeg_utils.run(self._clip_command(start_time, length, clip_file), timeout=300)
             except Exception as e:

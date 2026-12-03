@@ -89,7 +89,9 @@ filemask    = None   # --filemask:     Filter scenes by filename pattern (e.g. '
 # ─────────────────────────────────────────────
 vaapi          = True    # Enable VAAPI hardware acceleration if detected (Intel/AMD GPUs)
 nvenc          = False   # Enable NVIDIA NVENC hardware encoder (NVIDIA GPUs)
-cuda_decode    = None    # NVIDIA decode + GPU scaling for sprite frames and the internal phash backend:
+hw_decode      = True    # Decode on the GPU too for previews and marker clips when a hardware encoder is in use
+                         # (falls back to CPU decode for codecs the GPU cannot decode)
+cuda_decode    = None    # NVIDIA decode: sprite frames, internal phash backend, and previews/markers with nvenc:
                          # None = follow nvenc, True = on, False = off. Ignored while VAAPI is in use.
 hw_priority    = "vaapi" # Which encoder takes precedence when both are available: "vaapi" or "nvenc"
 vaapi_override = None    # Set by --vaapi / --novaapi CLI flags at runtime (do not change here)

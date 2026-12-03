@@ -161,6 +161,8 @@ On a system with an NVIDIA GPU and no usable VAAPI device, sprite frames and the
 cuda_decode = None   # None = follow nvenc (default), True = on, False = off
 ```
 
+With `nvenc = True` it also covers preview and marker clips, which are then decoded, scaled and encoded on the GPU (VAAPI does the same on Intel/AMD). Set `hw_decode = False` to keep clip decoding on the CPU.
+
 It is ignored while VAAPI is in use and falls back to software for any video the GPU cannot decode. The `binary` phash backend runs its own ffmpeg on the CPU, so set `phash_backend = "internal"` to hash on the GPU.
 
 ### Performance comparison

@@ -35,6 +35,7 @@ DEFAULTS = {
     "vaapi": True,
     "nvenc": False,
     "cuda_decode": None,
+    "hw_decode": True,
     "hw_priority": "vaapi",
     "vaapi_override": None,
     "generate_sprite": True,

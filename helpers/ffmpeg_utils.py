@@ -201,7 +201,9 @@ def h264_encode_args(use_vaapi, vaapi_device, width=640):
     Return (input_options, output_options) for an H.264 encode scaled to `width`
     with the aspect ratio preserved (even height).
 
-    input_options go before `-i`; output_options go after it.
+    input_options go before `-i`; output_options go after it. Output is always
+    8-bit 4:2:0: 10-bit sources would otherwise fail on NVENC or give an H.264
+    profile browsers cannot play.
     """
     if use_vaapi and vaapi_device:
         return (
@@ -212,19 +214,44 @@ def h264_encode_args(use_vaapi, vaapi_device, width=640):
     if config.nvenc:
         return (
             [],
-            ['-vf', f'scale={width}:-2', '-c:v', 'h264_nvenc', '-cq:v', '18', '-preset', 'p4'],
+            ['-vf', f'scale={width}:-2,format=yuv420p', '-c:v', 'h264_nvenc', '-cq:v', '18', '-preset', 'p4'],
         )
     return (
         [],
-        ['-vf', f'scale={width}:-2', '-c:v', 'libx264', '-crf', '18', '-preset', 'slow'],
+        ['-vf', f'scale={width}:-2,format=yuv420p', '-c:v', 'libx264', '-crf', '18', '-preset', 'slow'],
     )
+
+
+def h264_hw_decode_args(use_vaapi, vaapi_device, width=640):
+    """
+    Like h264_encode_args, but decoding on the GPU as well, so frames never leave
+    it: (input_options, output_options), or None when no GPU decode applies.
+
+    Not every codec can be decoded by every GPU. Callers try this first and fall
+    back to h264_encode_args (software decode, same encoder) when ffmpeg fails.
+    """
+    if not config.hw_decode:
+        return None
+    if use_vaapi and vaapi_device:
+        return (
+            ['-hwaccel', 'vaapi', '-hwaccel_device', vaapi_device, '-hwaccel_output_format', 'vaapi'],
+            ['-vf', f'scale_vaapi=w={width}:h=-2:format=nv12',
+             '-c:v', 'h264_vaapi', '-global_quality', '18'],
+        )
+    if config.nvenc and cuda_decode:
+        return (
+            ['-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda'],
+            ['-vf', f'scale_cuda={width}:-2:format=nv12',
+             '-c:v', 'h264_nvenc', '-cq:v', '18', '-preset', 'p4'],
+        )
+    return None
 
 
 # ─────────────────────────────────────────────
 # CUDA (NVIDIA) decode for frame extraction
 # ─────────────────────────────────────────────
-# Decided once at startup by resolve_cuda_decode(); read by the sprite and
-# phash generators. VAAPI, when in use, takes precedence over it.
+# Decided once at startup by resolve_cuda_decode(); read by the sprite, phash,
+# preview and marker generators. VAAPI, when in use, takes precedence over it.
 cuda_decode = False
 
 

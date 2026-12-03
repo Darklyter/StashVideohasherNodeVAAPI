@@ -248,3 +248,31 @@ def test_defaults_cover_every_setting_the_code_reads():
     used -= {'py'}
     known = set(config_defaults.DEFAULTS) | set(config_defaults.REQUIRED) | {"marker_path"}
     assert used <= known, sorted(used - known)
+
+
+def test_preview_falls_back_to_cpu_decode(monkeypatch, tmp_path):
+    """A clip that fails with GPU decode is retried with CPU decode, and the rest skip the GPU attempt."""
+    import config
+    from helpers import ffmpeg_utils
+    from helpers.preview_video_generator import PreviewVideoGenerator
+    monkeypatch.setattr(config, 'hw_decode', True, raising=False)
+    calls = []
+
+    def fake_run(cmd, timeout=None, check=True):
+        hw = '-hwaccel' in cmd
+        calls.append(hw)
+        assert cmd.index('-ss') < cmd.index('-t') < cmd.index('-i')
+        if hw:
+            raise RuntimeError('gpu cannot decode')
+        open(cmd[-1], 'wb').write(b'x')
+
+    monkeypatch.setattr(ffmpeg_utils, 'run', fake_run)
+    monkeypatch.setattr(ffmpeg_utils, 'probe_duration', lambda path: 600.0)
+    gen = PreviewVideoGenerator('/v/a.mp4', str(tmp_path / 'a.mp4'), 'abc', preview_clips=3,
+                                use_vaapi=True, vaapi_device='/dev/dri/renderD128')
+    gen.temp_dir = str(tmp_path / 'clips')
+    monkeypatch.setattr(config, 'max_workers', 1)
+    assert gen.hw_decode is True
+    clips = gen.generate_clips()
+    assert len(clips) == 3
+    assert calls == [True, False, False, False]

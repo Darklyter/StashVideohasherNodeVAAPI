@@ -76,13 +76,24 @@ class MarkerGenerator:
         use_vaapi = bool(self.use_vaapi) and bool(self.vaapi_device)
         input_opts, output_opts = ffmpeg_utils.h264_encode_args(use_vaapi, self.vaapi_device, width=640)
 
-        def build(output):
+        def command(input_opts, output_opts, output):
             return ([self.ffmpeg, '-y'] + input_opts +
                     ['-ss', str(self.marker_seconds), '-t', str(self.preview_duration),
                      '-i', self.video_path] +
                     output_opts + ['-an', '-loglevel', 'error', output])
 
-        return self._run_to(self.mp4_path, build, 300, "MP4 preview")
+        # Decode on the GPU as well when possible; CPU decode if that fails
+        hw_args = ffmpeg_utils.h264_hw_decode_args(use_vaapi, self.vaapi_device, width=640)
+        if hw_args:
+            try:
+                with ffmpeg_utils.atomic_output(self.mp4_path) as tmp_output:
+                    ffmpeg_utils.run(command(*hw_args, tmp_output), timeout=300)
+                return None
+            except Exception:
+                pass
+
+        return self._run_to(self.mp4_path, lambda output: command(input_opts, output_opts, output),
+                            300, "MP4 preview")
 
     def generate_thumbnail(self):
         """Generate WebP animated thumbnail. Returns error string or None."""
