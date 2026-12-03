@@ -35,6 +35,8 @@ DEFAULTS = {
     "vaapi": True,
     "nvenc": False,
     "cuda_decode": None,
+    "cuda_device": None,
+    "phash_gpu_scale": False,
     "hw_decode": True,
     "hw_priority": "vaapi",
     "vaapi_override": None,

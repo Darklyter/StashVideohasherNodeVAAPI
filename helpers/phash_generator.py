@@ -109,24 +109,19 @@ def _nfnt_resize_bilinear(img_pil, dst_w, dst_h):
 # ─────────────────────────────────────────────
 
 def _get_duration(video_path):
-    """Return video duration in seconds via ffprobe."""
-    return ffmpeg_utils.probe_duration(video_path)
+    """
+    Return video duration in seconds via ffprobe, rounded to two decimals as
+    Stash does (math.Round(duration*100)/100) — the frame timestamps derive from
+    it, so an unrounded value can select different frames than the binary.
+    """
+    duration = ffmpeg_utils.probe_duration(video_path)
+    return math.floor(duration * 100 + 0.5) / 100
 
 
-def _frame_command(video_path, timestamp, output, vaapi_device=None):
-    if vaapi_device:
-        return [config.ffmpeg,
-                '-vaapi_device', vaapi_device,
-                '-hwaccel', 'vaapi',
-                '-hwaccel_output_format', 'vaapi',
-                '-ss', f'{timestamp:.6f}',
-                '-i', video_path,
-                '-frames:v', '1',
-                '-vf', f'scale_vaapi={FRAME_WIDTH}:{FRAME_HEIGHT_EXPR},hwdownload,format=bgr0',
-                '-y', '-loglevel', 'error',
-                output]
+def _frame_command(video_path, timestamp, output):
+    # The same command the videohashes binary (Stash's videophash) runs
     return [config.ffmpeg,
-            '-ss', f'{timestamp:.6f}',
+            '-ss', repr(float(timestamp)),  # shortest exact form, as Go's fmt.Sprint prints it
             '-i', video_path,
             '-frames:v', '1',
             '-vf', f'scale={FRAME_WIDTH}:{FRAME_HEIGHT_EXPR}',
@@ -134,17 +129,18 @@ def _frame_command(video_path, timestamp, output, vaapi_device=None):
             output]
 
 
-def _extract_frames_cuda(video_path, timestamps):
-    """Extract all frames with CUDA decode. Returns PIL Images; raises on failure."""
+def _extract_frames_hw(video_path, timestamps, hw, device, gpu_scale):
+    """Extract all frames with GPU decode. Returns PIL Images; raises on failure."""
     prefix = ffmpeg_utils.tmp_path(f'phash_{os.getpid()}_{threading.get_ident()}')
     jobs = [(ts, f'{prefix}_{i:02d}.bmp') for i, ts in enumerate(timestamps)]
     try:
         os.makedirs(os.path.dirname(prefix), exist_ok=True)
-        ffmpeg_utils.cuda_extract_frames(video_path, jobs, FRAME_WIDTH)
+        ffmpeg_utils.hw_extract_frames(video_path, jobs, FRAME_WIDTH, hw,
+                                       device=device, gpu_scale=gpu_scale)
         frames = []
         for _, path in jobs:
             with Image.open(path) as img:
-                frames.append(img.copy())
+                frames.append(img.convert('RGB'))
         return frames
     finally:
         for _, path in jobs:
@@ -152,14 +148,11 @@ def _extract_frames_cuda(video_path, timestamps):
                 os.unlink(path)
 
 
-def _extract_frame(video_path, timestamp, vaapi_device=None):
-    """
-    Extract one frame at `timestamp` (VAAPI decode when a device is given,
-    software otherwise). Returns a PIL Image; raises on failure.
-    """
+def _extract_frame(video_path, timestamp):
+    """Extract one frame at `timestamp` with software decode. Returns a PIL Image; raises on failure."""
     tmp = ffmpeg_utils.tmp_path(f'phash_{os.getpid()}_{threading.get_ident()}.bmp')
     try:
-        ffmpeg_utils.run(_frame_command(video_path, timestamp, tmp, vaapi_device), timeout=60)
+        ffmpeg_utils.run(_frame_command(video_path, timestamp, tmp), timeout=60)
         with Image.open(tmp) as img:
             return img.copy()
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
@@ -171,33 +164,23 @@ def _extract_frame(video_path, timestamp, vaapi_device=None):
             os.unlink(tmp)
 
 
-def _build_sprite(video_path, duration, vaapi_device=None):
+def _build_sprite(video_path, duration, hw=None, device=None, gpu_scale=False):
     """
     Extract FRAME_COUNT frames and assemble into a COLUMNS×ROWS sprite grid.
     Returns a PIL Image.
     """
     offset    = 0.05 * duration
     step_size = (0.90 * duration) / FRAME_COUNT
+    timestamps = [offset + i * step_size for i in range(FRAME_COUNT)]
 
     frames = []
-    if ffmpeg_utils.cuda_decode and not vaapi_device:
+    if hw:
         try:
-            frames = _extract_frames_cuda(
-                video_path, [offset + i * step_size for i in range(FRAME_COUNT)])
+            frames = _extract_frames_hw(video_path, timestamps, hw, device, gpu_scale)
         except Exception:
             frames = []  # codec the GPU cannot decode, or out of GPU memory — use software
-
-    for i in range(len(frames), FRAME_COUNT):
-        ts = offset + i * step_size
-        if vaapi_device:
-            try:
-                frames.append(_extract_frame(video_path, ts, vaapi_device=vaapi_device))
-                continue
-            except Exception:
-                # VAAPI decode may fail for unsupported codecs (e.g. AV1, VP9 on
-                # older drivers) — use software for the rest of this video.
-                vaapi_device = None
-        frames.append(_extract_frame(video_path, ts))
+    if not frames:
+        frames = [_extract_frame(video_path, ts) for ts in timestamps]
 
     frame_w = frames[0].width
     frame_h = frames[0].height
@@ -244,15 +227,18 @@ def _phash_from_sprite(sprite):
 # Public interface
 # ─────────────────────────────────────────────
 
-def compute_phash(video_path, vaapi_device=None):
+def compute_phash(video_path, vaapi_device=None, hw=None, device=None, gpu_scale=None):
     """
     Compute the perceptual hash of a video file.
 
     Args:
         video_path:   Absolute path to the video file.
-        vaapi_device: VAAPI device path (e.g. '/dev/dri/renderD128'), or None
-                      for software decode.  Pass the value returned by
-                      vaapi_available() from the main script.
+        vaapi_device: VAAPI device path (e.g. '/dev/dri/renderD128') to decode on,
+                      as returned by vaapi_available() in the main script.
+        hw, device:   Explicit decoder choice ('vaapi' or 'cuda', and its device);
+                      overrides vaapi_device and the startup CUDA decision.
+                      hw='cpu' forces software decode.
+        gpu_scale:    Scale frames on the GPU as well (default: config.phash_gpu_scale).
 
     Returns:
         dict: {"phash": "<16-char lowercase hex>"}
@@ -260,11 +246,19 @@ def compute_phash(video_path, vaapi_device=None):
     Raises:
         Exception on ffprobe/ffmpeg failure or unreadable file.
     """
+    if hw is None:
+        if vaapi_device:
+            hw, device = 'vaapi', vaapi_device
+        elif ffmpeg_utils.cuda_decode:
+            hw, device = 'cuda', config.cuda_device
+    elif hw == 'cpu':
+        hw = None
+    if gpu_scale is None:
+        gpu_scale = bool(config.phash_gpu_scale)
+
     duration = _get_duration(video_path)
     if duration <= 0:
         raise RuntimeError(f"Invalid video duration ({duration}s) for {video_path}")
-    sprite   = _build_sprite(video_path, duration, vaapi_device=vaapi_device)
+    sprite   = _build_sprite(video_path, duration, hw=hw, device=device, gpu_scale=gpu_scale)
     phash    = _phash_from_sprite(sprite)
     return {"phash": phash}
-
-

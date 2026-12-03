@@ -267,33 +267,60 @@ def cuda_frame_args(width):
     )
 
 
-# Starting a CUDA context costs ~0.4s per ffmpeg process, which makes one process
-# per frame slower than software decode. Frames are therefore grabbed several per
-# process (one seeked input each). Every input holds a decoder in GPU memory, so
-# both the frames per process and the processes running at once are bounded.
-CUDA_FRAMES_PER_PROCESS = 8
-_cuda_slots = threading.BoundedSemaphore(3)
+# Starting a GPU context costs ~0.4s per ffmpeg process on NVIDIA, which makes one
+# process per frame slower than software decode. Frames are therefore grabbed
+# several per process (one seeked input each). Every input holds a decoder in GPU
+# memory, so both the frames per process and the processes running at once are bounded.
+HW_FRAMES_PER_PROCESS = 8
+_hw_slots = threading.BoundedSemaphore(3)
 
 
-def cuda_extract_frames(video_path, jobs, width, timeout=180):
+def hw_extract_frames(video_path, jobs, width, hw, device=None, gpu_scale=False, timeout=180):
     """
-    Grab one frame per (timestamp, output_path) in `jobs` with CUDA decode and GPU
-    scaling. Raises on any failure, so the caller can fall back to software.
+    Grab one frame per (timestamp, output_path) in `jobs`, decoding on the GPU.
+
+    hw:        'cuda' or 'vaapi'
+    device:    VAAPI render node, or CUDA device index (None = first GPU)
+    gpu_scale: True  = scale on the GPU too (fastest; pixels differ slightly from
+                       ffmpeg's software scaler)
+               False = download the decoded frame and scale on the CPU, which gives
+                       the same pixels as a pure software frame grab. A codec the
+                       GPU cannot decode is then decoded in software by ffmpeg
+                       itself, with the same result.
+
+    Raises on any failure, so the caller can fall back to software.
     """
-    input_opts, vf = cuda_frame_args(width)
-    for start in range(0, len(jobs), CUDA_FRAMES_PER_PROCESS):
-        chunk = jobs[start:start + CUDA_FRAMES_PER_PROCESS]
-        cmd = [config.ffmpeg, '-v', 'error', '-y', '-init_hw_device', 'cuda=cu']
+    if hw == 'vaapi':
+        init = f'vaapi=hw:{device}' if device else 'vaapi=hw'
+        gpu_vf = f'scale_vaapi={width}:-2,hwdownload,format=bgr0'
+    elif hw == 'cuda':
+        init = f'cuda=hw:{device}' if device not in (None, '') else 'cuda=hw'
+        gpu_vf = cuda_frame_args(width)[1]
+    else:
+        raise ValueError(f"Unknown hardware decoder: {hw!r}")
+    vf = gpu_vf if gpu_scale else f'scale={width}:-2'
+
+    for start in range(0, len(jobs), HW_FRAMES_PER_PROCESS):
+        chunk = jobs[start:start + HW_FRAMES_PER_PROCESS]
+        cmd = [config.ffmpeg, '-v', 'error', '-y', '-init_hw_device', init]
         for timestamp, _ in chunk:
-            cmd += ['-hwaccel', 'cuda', '-hwaccel_device', 'cu', '-hwaccel_output_format', 'cuda',
-                    '-ss', f'{timestamp:.6f}', '-i', video_path]
+            cmd += ['-hwaccel', hw, '-hwaccel_device', 'hw']
+            if gpu_scale:
+                cmd += ['-hwaccel_output_format', hw]
+            cmd += ['-ss', repr(float(timestamp)), '-i', video_path]
         for n, (_, output) in enumerate(chunk):
             cmd += ['-map', f'{n}:v:0', '-frames:v', '1', '-vf', vf, output]
-        with _cuda_slots:
+        with _hw_slots:
             run(cmd, timeout=timeout)
         for _, output in chunk:
             if not os.path.exists(output) or os.path.getsize(output) == 0:
-                raise RuntimeError(f"CUDA frame extraction produced no output: {output}")
+                raise RuntimeError(f"{hw} frame extraction produced no output: {output}")
+
+
+def cuda_extract_frames(video_path, jobs, width, timeout=180):
+    """CUDA decode and GPU scaling (used for sprite frames, where exact pixels do not matter)."""
+    hw_extract_frames(video_path, jobs, width, 'cuda', device=config.cuda_device,
+                      gpu_scale=True, timeout=timeout)
 
 
 def cuda_decode_works():
