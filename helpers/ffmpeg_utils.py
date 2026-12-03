@@ -271,8 +271,41 @@ def cuda_frame_args(width):
 # process per frame slower than software decode. Frames are therefore grabbed
 # several per process (one seeked input each). Every input holds a decoder in GPU
 # memory, so both the frames per process and the processes running at once are bounded.
+#
+# Measured for one process holding 8 decoders of a 4K HEVC file: about 2.4 GB of RAM
+# and 2.1 GB of GPU memory. The number of decoders per process therefore shrinks with
+# the frame size, and each decoder runs single-threaded: threads add nothing to GPU
+# decoding, and without the limit a codec that silently falls back to software would
+# start one frame-threaded decoder per input (5.7 GB for the same 8 inputs at 16 threads).
 HW_FRAMES_PER_PROCESS = 8
-_hw_slots = threading.BoundedSemaphore(3)
+_hw_slots = threading.BoundedSemaphore(2)
+
+
+def probe_frame_pixels(video_path, timeout=60):
+    """Width x height of the first video stream, or None when it cannot be read."""
+    try:
+        result = run(
+            [config.ffprobe, '-v', 'error', '-select_streams', 'v:0',
+             '-show_entries', 'stream=width,height', '-of', 'csv=p=0:s=x', video_path],
+            timeout=timeout, check=False,
+        )
+        width, height = result.stdout.decode('utf-8', errors='replace').split()[0].split('x')[:2]
+        return int(width) * int(height)
+    except ShutdownRequested:
+        raise
+    except Exception:
+        return None
+
+
+def hw_frames_per_process(pixels):
+    """Decoders to open in one ffmpeg process for a video of `pixels` per frame."""
+    if pixels is None:
+        return 2                      # unknown size: assume the worst
+    if pixels <= 1920 * 1088:
+        return HW_FRAMES_PER_PROCESS  # up to 1080p
+    if pixels <= 2560 * 1440:
+        return 4
+    return 2                          # 4K and above
 
 
 def hw_extract_frames(video_path, jobs, width, hw, device=None, gpu_scale=False, timeout=180):
@@ -300,11 +333,12 @@ def hw_extract_frames(video_path, jobs, width, hw, device=None, gpu_scale=False,
         raise ValueError(f"Unknown hardware decoder: {hw!r}")
     vf = gpu_vf if gpu_scale else f'scale={width}:-2'
 
-    for start in range(0, len(jobs), HW_FRAMES_PER_PROCESS):
-        chunk = jobs[start:start + HW_FRAMES_PER_PROCESS]
+    per_process = hw_frames_per_process(probe_frame_pixels(video_path))
+    for start in range(0, len(jobs), per_process):
+        chunk = jobs[start:start + per_process]
         cmd = [config.ffmpeg, '-v', 'error', '-y', '-init_hw_device', init]
         for timestamp, _ in chunk:
-            cmd += ['-hwaccel', hw, '-hwaccel_device', 'hw']
+            cmd += ['-threads', '1', '-hwaccel', hw, '-hwaccel_device', 'hw']
             if gpu_scale:
                 cmd += ['-hwaccel_output_format', hw]
             cmd += ['-ss', repr(float(timestamp)), '-i', video_path]

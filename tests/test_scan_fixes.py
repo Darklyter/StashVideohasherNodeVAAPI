@@ -276,3 +276,28 @@ def test_preview_falls_back_to_cpu_decode(monkeypatch, tmp_path):
     clips = gen.generate_clips()
     assert len(clips) == 3
     assert calls == [True, False, False, False]
+
+
+def test_hw_decoders_per_process_shrink_with_frame_size():
+    assert ffmpeg_utils.hw_frames_per_process(1920 * 1080) == 8
+    assert ffmpeg_utils.hw_frames_per_process(2560 * 1440) == 4
+    assert ffmpeg_utils.hw_frames_per_process(3840 * 2160) == 2
+    assert ffmpeg_utils.hw_frames_per_process(None) == 2
+
+
+def test_hw_extract_4k_uses_two_single_threaded_decoders_per_process(tmp_path, monkeypatch):
+    commands = []
+
+    def fake_run(cmd, timeout, check=True):
+        commands.append(cmd)
+        for arg in cmd:
+            if str(arg).endswith('.bmp'):
+                with open(arg, 'wb') as handle:
+                    handle.write(b'x')
+
+    monkeypatch.setattr(ffmpeg_utils, 'run', fake_run)
+    monkeypatch.setattr(ffmpeg_utils, 'probe_frame_pixels', lambda path: 3840 * 2160)
+    jobs = [(float(n), str(tmp_path / f'f{n}.bmp')) for n in range(5)]
+    ffmpeg_utils.hw_extract_frames('video.mkv', jobs, 160, 'cuda')
+    assert [cmd.count('-i') for cmd in commands] == [2, 2, 1]
+    assert all(cmd.count('-threads') == cmd.count('-i') for cmd in commands)
