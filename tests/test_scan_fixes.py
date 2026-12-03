@@ -301,3 +301,71 @@ def test_hw_extract_4k_uses_two_single_threaded_decoders_per_process(tmp_path, m
     ffmpeg_utils.hw_extract_frames('video.mkv', jobs, 160, 'cuda')
     assert [cmd.count('-i') for cmd in commands] == [2, 2, 1]
     assert all(cmd.count('-threads') == cmd.count('-i') for cmd in commands)
+
+
+def test_low_memory_threshold_defaults_to_tenth_of_ram_within_bounds(monkeypatch):
+    monkeypatch.setattr(config, 'low_memory_mb', None, raising=False)
+    assert ffmpeg_utils.low_memory_limit_mb(8000) == 1024
+    assert ffmpeg_utils.low_memory_limit_mb(16000) == 1600
+    assert ffmpeg_utils.low_memory_limit_mb(62000) == 4096
+    monkeypatch.setattr(config, 'low_memory_mb', 0, raising=False)
+    assert ffmpeg_utils.low_memory_limit_mb(62000) == 0
+
+
+def test_low_memory_runs_one_process_at_a_time(monkeypatch):
+    import threading, time
+    monkeypatch.setattr(config, 'low_memory_mb', 4096, raising=False)
+    monkeypatch.setattr(ffmpeg_utils, 'available_memory_mb', lambda: (3000, 62000))
+    monkeypatch.setattr(ffmpeg_utils, '_low_memory_warned', time.time())
+    running, peak = [], []
+
+    class FakeProc:
+        returncode = 0
+        def communicate(self, timeout=None):
+            running.append(1); peak.append(len(running)); time.sleep(0.05); running.pop()
+            return b'', b''
+
+    monkeypatch.setattr(ffmpeg_utils.subprocess, 'Popen', lambda cmd, **kw: FakeProc())
+    threads = [threading.Thread(target=ffmpeg_utils.run, args=(['x'], 5)) for _ in range(4)]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    assert max(peak) == 1
+    assert not ffmpeg_utils._low_memory_lock.locked()
+
+
+def test_enough_memory_keeps_processes_parallel(monkeypatch):
+    import threading, time
+    monkeypatch.setattr(config, 'low_memory_mb', 4096, raising=False)
+    monkeypatch.setattr(ffmpeg_utils, 'available_memory_mb', lambda: (30000, 62000))
+    running, peak = [], []
+
+    class FakeProc:
+        returncode = 0
+        def communicate(self, timeout=None):
+            running.append(1); peak.append(len(running)); time.sleep(0.1); running.pop()
+            return b'', b''
+
+    monkeypatch.setattr(ffmpeg_utils.subprocess, 'Popen', lambda cmd, **kw: FakeProc())
+    threads = [threading.Thread(target=ffmpeg_utils.run, args=(['x'], 5)) for _ in range(4)]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    assert max(peak) > 1
+
+
+def test_critically_low_memory_pauses_then_proceeds(monkeypatch):
+    import time
+    monkeypatch.setattr(config, 'low_memory_mb', 4096, raising=False)
+    monkeypatch.setattr(ffmpeg_utils, 'LOW_MEMORY_MAX_WAIT', 1.5)
+    monkeypatch.setattr(ffmpeg_utils, 'available_memory_mb', lambda: (500, 62000))
+    monkeypatch.setattr(ffmpeg_utils, '_low_memory_warned', time.time())
+
+    class FakeProc:
+        returncode = 0
+        def communicate(self, timeout=None):
+            return b'', b''
+
+    monkeypatch.setattr(ffmpeg_utils.subprocess, 'Popen', lambda cmd, **kw: FakeProc())
+    started = time.time()
+    ffmpeg_utils.run(['x'], 5)
+    assert 1.4 <= time.time() - started < 4
+    assert not ffmpeg_utils._low_memory_lock.locked()

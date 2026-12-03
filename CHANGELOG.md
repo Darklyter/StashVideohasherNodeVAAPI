@@ -12,7 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **GPU decode for previews and marker clips** - With VAAPI, or NVENC plus CUDA decode, clips are now decoded, scaled and encoded on the GPU (`hw_decode = True`, the default). A video the GPU cannot decode falls back to CPU decode with the same encoder
 - **Defaults for settings missing from `config.py`** - A `config.py` written for an older release no longer fails with `module 'config' has no attribute ...`; settings it lacks take the values from `config.py.example`
 
+- **Low-memory brake** - When available system memory falls below `low_memory_mb` (default: 10% of RAM, between 1 and 4 GB), ffmpeg processes are started one at a time instead of in parallel, and below half of that each start pauses for up to two minutes. Set `low_memory_mb = 0` to turn it off
+
 ### Fixed
+- **Memory use of batched GPU frame extraction** - One ffmpeg process decoding 8 frames of a 4K file held several GB, and three ran at once. Decoders per process now shrink with the frame size, each is single-threaded, and at most two processes run together
+- **NVENC health check on newer NVIDIA cards** - The test frame was smaller than the minimum those cards accept
 - **10-bit sources** - Previews and marker clips encoded with NVENC or libx264 after CPU decode are now always 8-bit 4:2:0. 10-bit input failed outright on NVENC and produced a profile browsers cannot play with libx264
 
 ## [1.4.0] - 2026-11-24

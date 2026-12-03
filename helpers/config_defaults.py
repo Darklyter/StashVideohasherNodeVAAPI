@@ -26,6 +26,7 @@ DEFAULTS = {
     "per_page": 25,
     "max_workers": 4,
     "max_ffmpeg_procs": 0,
+    "low_memory_mb": None,
     "batch_sleep": 5,
     "dry_run": False,
     "once": False,

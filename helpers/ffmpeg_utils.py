@@ -16,6 +16,7 @@ import signal
 import socket
 import subprocess
 import threading
+import time
 
 import config
 
@@ -56,6 +57,92 @@ def _get_semaphore():
         if _semaphore is None:
             _semaphore = threading.BoundedSemaphore(limit)
         return _semaphore
+
+
+# ─────────────────────────────────────────────
+# Low-memory brake
+# ─────────────────────────────────────────────
+# When the machine is short of memory, child processes are started one at a time
+# instead of in parallel; when it is very short, each start also waits a while for
+# memory to come back. Work never stops completely, so memory held by other
+# programs cannot stall a run for good.
+LOW_MEMORY_MAX_WAIT = 120     # seconds one process start waits when memory is very low
+_low_memory_lock = threading.Lock()
+_low_memory_warned = 0.0
+
+
+def available_memory_mb():
+    """(available_mb, total_mb) as reported by the kernel, or None if unknown (non-Linux)."""
+    try:
+        values = {}
+        with open('/proc/meminfo') as handle:
+            for line in handle:
+                key, _, rest = line.partition(':')
+                if key in ('MemAvailable', 'MemTotal'):
+                    values[key] = int(rest.split()[0]) // 1024
+        return values['MemAvailable'], values['MemTotal']
+    except Exception:
+        return None
+
+
+def low_memory_limit_mb(total_mb):
+    """
+    Threshold below which the brake engages: config.low_memory_mb, or when that is
+    None, 10% of installed memory kept between 1 GB and 4 GB. 0 disables the brake.
+    """
+    limit = getattr(config, 'low_memory_mb', None)
+    if limit is None:
+        return max(1024, min(4096, total_mb // 10))
+    return max(0, int(limit))
+
+
+def _memory_state():
+    """(available_mb, limit_mb) when memory is low, else None."""
+    reading = available_memory_mb()
+    if reading is None:
+        return None
+    available, total = reading
+    limit = low_memory_limit_mb(total)
+    if limit <= 0 or available >= limit:
+        return None
+    return available, limit
+
+
+def _warn_low_memory(available, limit, action):
+    global _low_memory_warned
+    now = time.time()
+    if now - _low_memory_warned >= 30:
+        _low_memory_warned = now
+        print(f"⚠️ Low memory: {available} MB available (threshold {limit} MB) — {action}")
+
+
+def _low_memory_brake():
+    """
+    Called before every child process starts. Returns True when the caller now holds
+    _low_memory_lock and must release it once its process has finished.
+    """
+    state = _memory_state()
+    if state is None:
+        return False
+    _warn_low_memory(*state, "running one process at a time")
+    while not _low_memory_lock.acquire(timeout=0.5):
+        if shutdown_event.is_set():
+            raise ShutdownRequested()
+        if _memory_state() is None:
+            return False                      # memory came back while queueing
+    try:
+        deadline = time.time() + LOW_MEMORY_MAX_WAIT
+        while time.time() < deadline:
+            state = _memory_state()
+            if state is None or state[0] >= state[1] // 2:
+                break                         # recovered, or low but not critical
+            _warn_low_memory(*state, f"pausing up to {LOW_MEMORY_MAX_WAIT}s")
+            if shutdown_event.wait(timeout=1):
+                raise ShutdownRequested()
+    except BaseException:
+        _low_memory_lock.release()
+        raise
+    return True
 
 
 def _signal_proc(proc, kill=False):
@@ -115,6 +202,8 @@ def run(cmd, timeout, check=True):
       terminal reaches only the Python process; shutdown stops them deliberately.
     - A timeout is always required; on expiry the child is killed and
       subprocess.TimeoutExpired is raised.
+    - When the machine is short of memory the start is delayed (see the low-memory
+      brake above); that wait does not count towards the timeout.
     - Raises ShutdownRequested instead of an error when the run was cut short
       by shutdown.
     """
@@ -126,7 +215,9 @@ def run(cmd, timeout, check=True):
         while not sem.acquire(timeout=0.5):
             if shutdown_event.is_set():
                 raise ShutdownRequested()
+    braked = False
     try:
+        braked = _low_memory_brake()
         kwargs = dict(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if os.name == "posix":
             kwargs["start_new_session"] = True
@@ -148,6 +239,8 @@ def run(cmd, timeout, check=True):
             with _procs_lock:
                 _procs.discard(proc)
     finally:
+        if braked:
+            _low_memory_lock.release()
         if sem is not None:
             sem.release()
 
