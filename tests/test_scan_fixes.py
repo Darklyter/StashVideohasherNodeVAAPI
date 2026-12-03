@@ -226,3 +226,25 @@ def test_preview_clip_limits_input_duration():
                                     use_vaapi=vaapi, vaapi_device='/dev/dri/renderD128')
         cmd = gen._clip_command(12.5, 1, '/tmp/clip.mp4')
         assert cmd.index('-ss') < cmd.index('-t') < cmd.index('-i')
+
+
+def test_old_config_gets_defaults(monkeypatch):
+    """A config.py that predates newer settings must not raise AttributeError."""
+    import config
+    from helpers import config_defaults
+    for name in ('batch_sleep', 'max_ffmpeg_procs', 'marker_batch_size'):
+        monkeypatch.delattr(config, name, raising=False)
+    filled = config_defaults.apply_defaults()
+    assert {'batch_sleep', 'max_ffmpeg_procs', 'marker_batch_size'} <= set(filled)
+    assert config.batch_sleep == 5 and config.max_ffmpeg_procs == 0
+
+
+def test_defaults_cover_every_setting_the_code_reads():
+    import re, glob
+    from helpers import config_defaults
+    used = set()
+    for path in ['phash_videohasher_main.py'] + glob.glob('helpers/*.py'):
+        used |= set(re.findall(r'\bconfig\.([a-z_][a-z_0-9]*)', open(path, encoding='utf-8').read()))
+    used -= {'py'}
+    known = set(config_defaults.DEFAULTS) | set(config_defaults.REQUIRED) | {"marker_path"}
+    assert used <= known, sorted(used - known)

@@ -1,0 +1,85 @@
+# helpers/config_defaults.py
+#
+# Fills in settings that an older config.py does not define, so a node whose
+# config.py predates a release keeps working after an update. Values here match
+# config.py.example. Machine-specific settings (Stash host, tag ids, output
+# paths) have no sensible default and are reported by missing_required().
+
+import os
+import platform
+
+import config
+
+_WINDOWS = platform.system() == "Windows"
+
+DEFAULTS = {
+    "windows": _WINDOWS,
+    "stash_scheme": "http",
+    "stash_port": 9999,
+    "stash_api_key": None,
+    "phash_backend": "binary",
+    "binary": r".\bin\videohashes-windows.exe" if _WINDOWS else "./bin/videohashes-linux",
+    "ffmpeg": "ffmpeg",
+    "ffprobe": "ffprobe",
+    "excluded_paths": [],
+    "translations": (),
+    "per_page": 25,
+    "max_workers": 4,
+    "max_ffmpeg_procs": 0,
+    "batch_sleep": 5,
+    "dry_run": False,
+    "once": False,
+    "verbose": False,
+    "debug": False,
+    "filemask": None,
+    "vaapi": True,
+    "nvenc": False,
+    "cuda_decode": None,
+    "hw_priority": "vaapi",
+    "vaapi_override": None,
+    "generate_sprite": True,
+    "generate_preview": True,
+    "preview_audio": False,
+    "preview_clips": 15,
+    "preview_clip_length": 1,
+    "preview_skip_seconds": 15,
+    "generate_markers": False,
+    "marker_batch_size": 50,
+    "error_log_path": "error_log.txt",
+    "error_log_max_mb": 10,
+    "marker_preview_enabled": True,
+    "marker_thumbnail_enabled": True,
+    "marker_screenshot_enabled": True,
+    "marker_preview_duration": 20,
+    "marker_thumbnail_duration": 5,
+    "marker_thumbnail_fps": 12,
+}
+
+REQUIRED = (
+    "stash_host",
+    "hashing_tag", "hashing_error_tag", "cover_error_tag",
+    "sprite_path", "preview_path",
+)
+
+
+def apply_defaults():
+    """Set every missing optional setting on the config module. Returns the names filled in."""
+    filled = []
+    for name, value in DEFAULTS.items():
+        if not hasattr(config, name):
+            setattr(config, name, value)
+            filled.append(name)
+    # Stash keeps marker media next to the previews: <generated>/markers beside
+    # <generated>/screenshots, so the generated root is the preview path's parent.
+    if not hasattr(config, "marker_path") and hasattr(config, "preview_path"):
+        config.marker_path = os.path.dirname(os.path.normpath(config.preview_path))
+        filled.append("marker_path")
+    return filled
+
+
+def missing_required():
+    """Names of machine-specific settings config.py does not define."""
+    return [name for name in REQUIRED if not hasattr(config, name)]
+
+
+FILLED = apply_defaults()

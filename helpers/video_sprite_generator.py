@@ -29,12 +29,14 @@ class VideoSpriteGenerator:
         self.ffprobe = ffprobe
         self.use_vaapi = bool(use_vaapi) and bool(vaapi_device)
         self.vaapi_device = vaapi_device
+        # Hardware decode for frame grabs: 'vaapi', 'cuda' or None (software)
+        self.hw_decode = 'vaapi' if self.use_vaapi else ('cuda' if ffmpeg_utils.cuda_decode else None)
 
     def get_video_duration(self):
         return ffmpeg_utils.probe_duration(self.video_path)
 
-    def _frame_command(self, timestamp, output_file, use_vaapi):
-        if use_vaapi:
+    def _frame_command(self, timestamp, output_file, hw_decode):
+        if hw_decode == 'vaapi':
             return [
                 self.ffmpeg, '-hwaccel', 'vaapi', '-hwaccel_output_format', 'vaapi',
                 '-vaapi_device', self.vaapi_device,
@@ -55,16 +57,17 @@ class VideoSpriteGenerator:
     def extract_frame(self, i, interval):
         timestamp = i * interval
         output_file = os.path.join(self.temp_dir, f'frame_{i:03d}.png')
-        if self.use_vaapi:
+        hw_decode = self.hw_decode
+        if hw_decode == 'vaapi':
             try:
-                ffmpeg_utils.run(self._frame_command(timestamp, output_file, True), timeout=120)
+                ffmpeg_utils.run(self._frame_command(timestamp, output_file, hw_decode), timeout=120)
                 return i, timestamp, output_file
             except Exception:
                 # Hardware decode is not available for every codec/driver —
                 # use software for this and all remaining frames of this video.
-                self.use_vaapi = False
+                self.hw_decode = None
         try:
-            ffmpeg_utils.run(self._frame_command(timestamp, output_file, False), timeout=120)
+            ffmpeg_utils.run(self._frame_command(timestamp, output_file, None), timeout=120)
         except Exception as e:
             raise RuntimeError(f"ffmpeg failed extracting frame {i}: {ffmpeg_utils.error_detail(e)}")
         return i, timestamp, output_file
@@ -77,6 +80,18 @@ class VideoSpriteGenerator:
         if not duration or duration <= 0:
             raise RuntimeError(f"Invalid video duration ({duration}) for {self.video_path}")
         interval = duration / self.total_shots
+
+        if self.hw_decode == 'cuda':
+            # All frames in a few ffmpeg processes (see ffmpeg_utils.cuda_extract_frames)
+            frames = [(i, i * interval, os.path.join(self.temp_dir, f'frame_{i:03d}.png'))
+                      for i in range(self.total_shots)]
+            try:
+                ffmpeg_utils.cuda_extract_frames(
+                    self.video_path, [(ts, path) for _, ts, path in frames], self.max_width)
+                return interval, frames
+            except Exception:
+                # Codec the GPU cannot decode, or out of GPU memory — use software
+                self.hw_decode = None
 
         frames = []
         executor = ThreadPoolExecutor(max_workers=config.max_workers)

@@ -221,6 +221,92 @@ def h264_encode_args(use_vaapi, vaapi_device, width=640):
 
 
 # ─────────────────────────────────────────────
+# CUDA (NVIDIA) decode for frame extraction
+# ─────────────────────────────────────────────
+# Decided once at startup by resolve_cuda_decode(); read by the sprite and
+# phash generators. VAAPI, when in use, takes precedence over it.
+cuda_decode = False
+
+
+def cuda_frame_args(width):
+    """
+    Return (input_options, video_filter) for grabbing a frame scaled to `width`
+    with NVDEC decode and GPU scaling. format=nv12 on the GPU makes 10-bit
+    sources downloadable as 8-bit.
+    """
+    return (
+        ['-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda'],
+        f'scale_cuda={width}:-2:format=nv12,hwdownload,format=nv12',
+    )
+
+
+# Starting a CUDA context costs ~0.4s per ffmpeg process, which makes one process
+# per frame slower than software decode. Frames are therefore grabbed several per
+# process (one seeked input each). Every input holds a decoder in GPU memory, so
+# both the frames per process and the processes running at once are bounded.
+CUDA_FRAMES_PER_PROCESS = 8
+_cuda_slots = threading.BoundedSemaphore(3)
+
+
+def cuda_extract_frames(video_path, jobs, width, timeout=180):
+    """
+    Grab one frame per (timestamp, output_path) in `jobs` with CUDA decode and GPU
+    scaling. Raises on any failure, so the caller can fall back to software.
+    """
+    input_opts, vf = cuda_frame_args(width)
+    for start in range(0, len(jobs), CUDA_FRAMES_PER_PROCESS):
+        chunk = jobs[start:start + CUDA_FRAMES_PER_PROCESS]
+        cmd = [config.ffmpeg, '-v', 'error', '-y', '-init_hw_device', 'cuda=cu']
+        for timestamp, _ in chunk:
+            cmd += ['-hwaccel', 'cuda', '-hwaccel_device', 'cu', '-hwaccel_output_format', 'cuda',
+                    '-ss', f'{timestamp:.6f}', '-i', video_path]
+        for n, (_, output) in enumerate(chunk):
+            cmd += ['-map', f'{n}:v:0', '-frames:v', '1', '-vf', vf, output]
+        with _cuda_slots:
+            run(cmd, timeout=timeout)
+        for _, output in chunk:
+            if not os.path.exists(output) or os.path.getsize(output) == 0:
+                raise RuntimeError(f"CUDA frame extraction produced no output: {output}")
+
+
+def cuda_decode_works():
+    """Decode and GPU-scale one frame of a generated clip. Returns (ok, message)."""
+    sample = tmp_path('cuda_probe.mkv')
+    frame = tmp_path('cuda_probe.png')
+    try:
+        os.makedirs(os.path.dirname(sample), exist_ok=True)
+        run([config.ffmpeg, '-v', 'error', '-y', '-f', 'lavfi',
+             '-i', 'testsrc2=s=640x360:r=25:d=1', '-pix_fmt', 'yuv420p',
+             '-c:v', 'libx264', '-preset', 'ultrafast', sample], timeout=60)
+        cuda_extract_frames(sample, [(0, frame)], 160, timeout=60)
+        return True, "CUDA decode working"
+    except Exception as e:
+        return False, f"CUDA decode failed: {error_detail(e)}"
+    finally:
+        for path in (sample, frame):
+            if os.path.exists(path):
+                os.unlink(path)
+
+
+def resolve_cuda_decode(vaapi_in_use):
+    """
+    Decide whether frame extraction uses CUDA decode and remember it.
+    config.cuda_decode: True = use it, False = never, None = follow config.nvenc.
+    Returns (enabled, message).
+    """
+    global cuda_decode
+    cuda_decode = False
+    wanted = config.cuda_decode if config.cuda_decode is not None else bool(config.nvenc)
+    if not wanted:
+        return False, "CUDA decode not enabled"
+    if vaapi_in_use:
+        return False, "CUDA decode not used (VAAPI is active)"
+    ok, message = cuda_decode_works()
+    cuda_decode = ok
+    return ok, message
+
+
+# ─────────────────────────────────────────────
 # Output and temp files
 # ─────────────────────────────────────────────
 @contextlib.contextmanager

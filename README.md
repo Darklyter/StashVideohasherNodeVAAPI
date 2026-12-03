@@ -153,6 +153,16 @@ python phash_videohasher_main.py --hw-priority nvenc
 
 Encoder resolution order: **VAAPI → NVENC → libx264**
 
+### CUDA decode (NVIDIA)
+
+On a system with an NVIDIA GPU and no usable VAAPI device, sprite frames and the `internal` phash backend can also decode and scale on the GPU:
+
+```python
+cuda_decode = None   # None = follow nvenc (default), True = on, False = off
+```
+
+It is ignored while VAAPI is in use and falls back to software for any video the GPU cannot decode. The `binary` phash backend runs its own ffmpeg on the CPU, so set `phash_backend = "internal"` to hash on the GPU.
+
 ### Performance comparison
 
 When benchmarked on a batch of 25 comparable scenes VAAPI came out ~35% faster than NVENC. Results will vary depending on your GPU generation, driver version, and video characteristics — but GPU acceleration over software is always worth enabling if you have it.

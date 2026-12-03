@@ -500,6 +500,14 @@ Other useful options:
 
 def _run(args):
     from helpers.vaapi_utils import vaapi_available
+    from helpers import config_defaults
+
+    missing = config_defaults.missing_required()
+    if missing:
+        print(f"❌ config.py is missing required settings: {', '.join(missing)} (see config.py.example)")
+        return 1
+    if config_defaults.FILLED and (config.verbose or config.debug):
+        print(f"ℹ️ config.py does not set: {', '.join(config_defaults.FILLED)} — using defaults (see config.py.example)")
 
     # Hardware encoder resolution (evaluated once at startup)
     from helpers.vaapi_utils import vaapi_available
@@ -540,6 +548,14 @@ def _run(args):
         vaapi_device = None
         if config.verbose:
             print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] 🚀 NVENC takes priority over VAAPI (hw_priority=nvenc).")
+
+    # Step 4: NVIDIA decode for sprite frames and the internal phash backend
+    cuda_enabled, cuda_message = ffmpeg_utils.resolve_cuda_decode(vaapi_supported)
+    cuda_wanted = config.cuda_decode if config.cuda_decode is not None else config.nvenc
+    if cuda_wanted and not cuda_enabled and not vaapi_supported:
+        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] ⚠️ {cuda_message} — frame extraction will use the CPU.")
+    elif config.verbose and cuda_enabled:
+        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] 🚀 CUDA decode enabled for frame extraction.")
 
     # Report final encoder selection
     if config.verbose:

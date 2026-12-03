@@ -134,6 +134,24 @@ def _frame_command(video_path, timestamp, output, vaapi_device=None):
             output]
 
 
+def _extract_frames_cuda(video_path, timestamps):
+    """Extract all frames with CUDA decode. Returns PIL Images; raises on failure."""
+    prefix = ffmpeg_utils.tmp_path(f'phash_{os.getpid()}_{threading.get_ident()}')
+    jobs = [(ts, f'{prefix}_{i:02d}.bmp') for i, ts in enumerate(timestamps)]
+    try:
+        os.makedirs(os.path.dirname(prefix), exist_ok=True)
+        ffmpeg_utils.cuda_extract_frames(video_path, jobs, FRAME_WIDTH)
+        frames = []
+        for _, path in jobs:
+            with Image.open(path) as img:
+                frames.append(img.copy())
+        return frames
+    finally:
+        for _, path in jobs:
+            if os.path.exists(path):
+                os.unlink(path)
+
+
 def _extract_frame(video_path, timestamp, vaapi_device=None):
     """
     Extract one frame at `timestamp` (VAAPI decode when a device is given,
@@ -162,7 +180,14 @@ def _build_sprite(video_path, duration, vaapi_device=None):
     step_size = (0.90 * duration) / FRAME_COUNT
 
     frames = []
-    for i in range(FRAME_COUNT):
+    if ffmpeg_utils.cuda_decode and not vaapi_device:
+        try:
+            frames = _extract_frames_cuda(
+                video_path, [offset + i * step_size for i in range(FRAME_COUNT)])
+        except Exception:
+            frames = []  # codec the GPU cannot decode, or out of GPU memory — use software
+
+    for i in range(len(frames), FRAME_COUNT):
         ts = offset + i * step_size
         if vaapi_device:
             try:

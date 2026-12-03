@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **CUDA decode for frame extraction** - On NVIDIA systems without VAAPI, sprite frames and the internal phash backend can decode and scale on the GPU. Frames are grabbed several per ffmpeg process, because starting a CUDA context for every frame is slower than software decode. Controlled by `cuda_decode` (`None` follows `nvenc`); falls back to software per video. The `binary` phash backend runs its own ffmpeg and is not affected
+- **Defaults for settings missing from `config.py`** - A `config.py` written for an older release no longer fails with `module 'config' has no attribute ...`; settings it lacks take the values from `config.py.example`
+
 ## [1.4.0] - 2026-11-24
 
 ### Fixed
