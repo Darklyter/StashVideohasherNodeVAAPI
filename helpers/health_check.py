@@ -111,7 +111,9 @@ def check_nvenc_encoding():
         os.makedirs(os.path.dirname(test_output), exist_ok=True)
         result = subprocess.run([
             config.ffmpeg,
-            '-f', 'lavfi', '-i', 'testsrc=duration=1:size=128x72:rate=10',
+            # 256x144: newer NVIDIA cards reject frames below about 160x90
+            '-f', 'lavfi', '-i', 'testsrc=duration=1:size=256x144:rate=10',
+            '-vf', 'format=yuv420p',
             '-c:v', 'h264_nvenc',
             '-cq:v', '25',
             '-preset', 'p4',
