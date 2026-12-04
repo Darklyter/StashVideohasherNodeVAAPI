@@ -73,6 +73,18 @@ def _generate_cover(scene_id, filename, filename_pretty, filehash, performed_opt
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
+def phash_from_binary_output(stdout):
+    """
+    The phash from the binary's JSON output. A file whose duration cannot be read
+    (usually a truncated one) is reported with duration 0 and a hash made of 25
+    copies of its first frame, which must not be stored.
+    """
+    result = json.loads(stdout.decode("utf-8"))
+    if not (result.get('duration') or 0) > 0:
+        raise ValueError("Video duration is unknown or 0 (damaged file?), phash rejected")
+    return result['phash']
+
+
 def process_scene(scene, index=None, total_batch=None, vaapi_supported=False, vaapi_device=None):
     start_time = time.time()
     scene_id = scene['id']
@@ -142,7 +154,7 @@ def process_scene(scene, index=None, total_batch=None, vaapi_supported=False, va
             try:
                 if binary_backend:
                     proc = ffmpeg_utils.run([config.binary, '-json', filename], timeout=300)
-                    phash = json.loads(proc.stdout.decode("utf-8"))['phash']
+                    phash = phash_from_binary_output(proc.stdout)
                 else:
                     phash = compute_phash(filename, vaapi_device=vaapi_device if vaapi_supported else None)['phash']
                 update_phash(file_id, phash)

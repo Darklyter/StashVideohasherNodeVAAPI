@@ -114,8 +114,10 @@ def _get_duration(video_path):
     Stash does (math.Round(duration*100)/100) — the frame timestamps derive from
     it, so an unrounded value can select different frames than the binary.
     """
-    duration = ffmpeg_utils.probe_duration(video_path)
-    return math.floor(duration * 100 + 0.5) / 100
+    duration = math.floor(ffmpeg_utils.probe_duration(video_path) * 100 + 0.5) / 100
+    if duration <= 0:
+        raise RuntimeError("Video duration is 0 (damaged file?), phash rejected")
+    return duration
 
 
 def _frame_command(video_path, timestamp, output):

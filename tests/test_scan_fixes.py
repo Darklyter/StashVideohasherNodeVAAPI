@@ -369,3 +369,16 @@ def test_critically_low_memory_pauses_then_proceeds(monkeypatch):
     ffmpeg_utils.run(['x'], 5)
     assert 1.4 <= time.time() - started < 4
     assert not ffmpeg_utils._low_memory_lock.locked()
+
+
+def test_phash_rejected_when_duration_is_zero(monkeypatch):
+    import pytest
+    from helpers import phash_generator, scene_processor
+    parse = scene_processor.phash_from_binary_output
+    assert parse(b'{"duration": 12.5, "phash": "abc"}') == 'abc'
+    for bad in (b'{"duration": 0, "phash": "abc"}', b'{"phash": "abc"}'):
+        with pytest.raises(ValueError):
+            parse(bad)
+    monkeypatch.setattr(ffmpeg_utils, 'probe_duration', lambda path: 0.0)
+    with pytest.raises(RuntimeError):
+        phash_generator._get_duration('x.mkv')

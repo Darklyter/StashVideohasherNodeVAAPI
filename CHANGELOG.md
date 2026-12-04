@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **Memory use of batched GPU frame extraction** - One ffmpeg process decoding 8 frames of a 4K file held several GB, and three ran at once. Decoders per process now shrink with the frame size, each is single-threaded, and at most two processes run together
+- **Meaningless phashes for damaged files** - A file whose duration cannot be read got a phash built from 25 copies of its first frame. Such hashes are now rejected and the scene is tagged with the hashing error tag
 - **NVENC health check on newer NVIDIA cards** - The test frame was smaller than the minimum those cards accept
 - **10-bit sources** - Previews and marker clips encoded with NVENC or libx264 after CPU decode are now always 8-bit 4:2:0. 10-bit input failed outright on NVENC and produced a profile browsers cannot play with libx264
 
