@@ -65,7 +65,8 @@ media_error_tag   = None  # "Media Error" — sprite or preview generation faile
 
 # A node that is killed (power loss, kill -9, OOM) leaves its scenes tagged "In Process".
 # Claims older than this many hours are released at startup; 0 = never (use --clear-hashing-tags).
-# Stale-ness is judged by the scene's last update in Stash, so keep this well above your longest scene.
+# Stale-ness is judged by the scene's last update in Stash; a working node refreshes its own claims
+# every stale_claim_hours / 4. Use the same value on every node (0 on all of them, or the same number).
 stale_claim_hours = 6
 
 # ─────────────────────────────────────────────

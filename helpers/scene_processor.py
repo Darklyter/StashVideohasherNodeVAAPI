@@ -11,7 +11,7 @@ import requests
 
 import config
 from helpers import ffmpeg_utils
-from helpers.paths import translate_path
+from helpers.paths import translate_path, is_excluded
 from helpers.video_sprite_generator import VideoSpriteGenerator
 from helpers.preview_video_generator import PreviewVideoGenerator
 from helpers.stash_utils import (
@@ -190,6 +190,12 @@ def process_scene(scene, index=None, total_batch=None, vaapi_supported=False, va
         # stays in the "needs a phash" filter until all of them have one. A scene
         # retried only for a cover error has nothing to hash here.
         for file in _files_needing_phash(scene):
+            if file is not scene['files'][0] and is_excluded(file.get('path', '')):
+                # The scene was picked by its primary file; an extra file under
+                # excluded_paths is left alone, the same as any excluded file.
+                if config.verbose:
+                    print(f"[{_now()}] ⏭️ Skipping excluded file {file.get('path')} of scene {scene_id}")
+                continue
             local_path = filename if file is scene['files'][0] else os.path.normpath(translate_path(file['path']))
             label = filename_pretty if file is scene['files'][0] else os.path.basename(file['path'])
             if config.dry_run:
@@ -211,6 +217,9 @@ def process_scene(scene, index=None, total_batch=None, vaapi_supported=False, va
                 success = False
                 # Don't return early - release_scene in finally block
         phash_ok = success
+        # Sprite/preview failures are tagged after the markers: tagging drops the
+        # claim, and the markers below still work on this scene.
+        media_errors = []
 
         # ── Cover ──────────────────────────────────────────
         try:
@@ -245,7 +254,7 @@ def process_scene(scene, index=None, total_batch=None, vaapi_supported=False, va
                             print(f"🟡 [DEBUG] Finished sprite generation for {filename_pretty} in {time.time() - sprite_start:.2f} seconds")
                     except Exception as e:
                         log_scene_failure(scene_id, filename_pretty, "sprite generation", e)
-                        tag_scene_error(scene_id, media_error_tag(), str(e))
+                        media_errors.append(f"sprite: {e}")
                         success = False
                         # Don't return early - continue to release scene
 
@@ -274,7 +283,7 @@ def process_scene(scene, index=None, total_batch=None, vaapi_supported=False, va
                             print(f"🟡 [DEBUG] Finished preview generation for {filename_pretty} in {time.time() - preview_start:.2f} seconds")
                     except Exception as e:
                         log_scene_failure(scene_id, filename_pretty, "preview generation", e)
-                        tag_scene_error(scene_id, media_error_tag(), str(e))
+                        media_errors.append(f"preview: {e}")
                         success = False
                         # Don't return early - continue to release scene
 
@@ -329,6 +338,9 @@ def process_scene(scene, index=None, total_batch=None, vaapi_supported=False, va
             except Exception as e:
                 log_scene_failure(scene_id, filename_pretty, "marker discovery", e)
                 # Don't fail scene processing for marker discovery errors
+
+        if media_errors:
+            tag_scene_error(scene_id, media_error_tag(), "; ".join(media_errors))
 
         if config.verbose and success:
             options_str = ', '.join(performed_options) if performed_options else 'none'

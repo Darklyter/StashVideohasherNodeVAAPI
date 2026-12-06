@@ -181,6 +181,9 @@ GPU_FAILURE_LIMIT = 5
 _gpu_lock = threading.Lock()
 _gpu_failures = 0
 _gpu_disabled = False
+# Which decoder made the frames of the last sprite: the hw name or "software".
+# Lets tools tell a GPU result from a silent software fallback.
+last_decoder = None
 _gpu_reported = False
 
 
@@ -210,7 +213,9 @@ def _build_sprite(video_path, duration, hw=None, device=None, gpu_scale=False):
     step_size = (0.90 * duration) / FRAME_COUNT
     timestamps = [offset + i * step_size for i in range(FRAME_COUNT)]
 
+    global last_decoder
     frames = []
+    gpu_error = None
     if hw:
         try:
             frames = _extract_frames_hw(video_path, timestamps, hw, device, gpu_scale)
@@ -224,10 +229,16 @@ def _build_sprite(video_path, duration, hw=None, device=None, gpu_scale=False):
         except Exception as e:
             # Codec the GPU cannot decode, several video streams, out of GPU
             # memory... — use software for this file
-            _gpu_result(hw, e)
+            gpu_error = e
             frames = []
+    last_decoder = hw if frames else "software"
     if not frames:
+        # If software fails as well the file is at fault (damaged, frames past
+        # its real end...), not the GPU: only a software success counts the
+        # GPU error towards GPU_FAILURE_LIMIT.
         frames = [_extract_frame(video_path, ts) for ts in timestamps]
+        if gpu_error is not None:
+            _gpu_result(hw, gpu_error)
 
     frame_w = frames[0].width
     frame_h = frames[0].height

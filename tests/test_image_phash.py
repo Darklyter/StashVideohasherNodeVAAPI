@@ -277,8 +277,12 @@ class TestStashWrites(unittest.TestCase):
         self.stash.call_GQL.reset_mock()
         due = stash_utils._held_claims[key] + 6 * 3600 / 4
         self.assertEqual(stash_utils.refresh_held_claims(now=due), [key])
-        modes = [c.args[1]["input"]["tag_ids"]["mode"] for c in self.stash.call_GQL.call_args_list]
-        self.assertEqual(modes, ["REMOVE", "ADD"])
+        self.assertEqual(self.stash.call_GQL.call_count, 1)       # REMOVE and ADD in one request
+        query, variables = self.stash.call_GQL.call_args.args
+        self.assertIn("bulkGalleryUpdate", query)
+        self.assertNotIn("bulkSceneUpdate", query)
+        self.assertEqual([(variables[k]["ids"], variables[k]["tag_ids"]["mode"]) for k in ("remove", "add")],
+                         [(["7"], "REMOVE"), (["7"], "ADD")])
         self.stash.update_scenes.assert_not_called()
         stash_utils.release_gallery("7")
         self.assertNotIn(key, stash_utils._held_claims)

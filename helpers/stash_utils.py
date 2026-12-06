@@ -391,6 +391,25 @@ def _drop_claim(scene_id):
     with _held_claims_lock:
         _held_claims.pop(str(scene_id), None)
 
+def _refresh_mutation(kind):
+    mutation, input_type = _BULK_UPDATE[kind]
+    return (f"mutation RefreshClaims($remove: {input_type}!, $add: {input_type}!) {{\n"
+            f"  remove: {mutation}(input: $remove) {{ id }}\n"
+            f"  add: {mutation}(input: $add) {{ id }}\n}}")
+
+def _reapply_hashing_tag(kind, ids):
+    """
+    Remove and re-add the hashing tag on scenes or galleries in one request
+    (GraphQL runs the two mutations in order), so the claim's tag date moves
+    forward without a moment where they look unclaimed to other nodes.
+    """
+    ids = [str(i) for i in ids]
+    tag = [str(config.hashing_tag)]
+    stash.call_GQL(_refresh_mutation(kind), {
+        "remove": {"ids": ids, "tag_ids": {"ids": tag, "mode": "REMOVE"}},
+        "add": {"ids": ids, "tag_ids": {"ids": tag, "mode": "ADD"}},
+    })
+
 def refresh_held_claims(now=None):
     """
     Re-apply this process's claims that are due. Returns the refreshed keys:
@@ -407,11 +426,9 @@ def refresh_held_claims(now=None):
         scenes = [key for key in due if not key.startswith(GALLERY_KEY)]
         galleries = [key[len(GALLERY_KEY):] for key in due if key.startswith(GALLERY_KEY)]
         if scenes:
-            stash.update_scenes({"ids": scenes, "tag_ids": {"ids": config.hashing_tag, "mode": "REMOVE"}})
-            stash.update_scenes({"ids": scenes, "tag_ids": {"ids": config.hashing_tag, "mode": "ADD"}})
+            _reapply_hashing_tag("scene", scenes)
         if galleries:
-            bulk_tag("gallery", galleries, config.hashing_tag, "REMOVE")
-            bulk_tag("gallery", galleries, config.hashing_tag, "ADD")
+            _reapply_hashing_tag("gallery", galleries)
         for key in due:
             _held_claims[key] = now
     return due
@@ -580,7 +597,8 @@ def release_stale_claims():
 GALLERY_KEY = "g:"       # _held_claims key prefix for galleries
 PHASH_WRITE_CHUNK = 100  # fileSetFingerprints calls per GraphQL request
 
-_BULK_UPDATE = {"image": ("bulkImageUpdate", "BulkImageUpdateInput"),
+_BULK_UPDATE = {"scene": ("bulkSceneUpdate", "BulkSceneUpdateInput"),
+                "image": ("bulkImageUpdate", "BulkImageUpdateInput"),
                 "gallery": ("bulkGalleryUpdate", "BulkGalleryUpdateInput")}
 
 def bulk_tag(kind, ids, tag, mode):

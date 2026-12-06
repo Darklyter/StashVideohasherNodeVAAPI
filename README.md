@@ -283,6 +283,8 @@ Two nodes can still grab the same scene in a very small window, but the random p
 
 **Stale claims.** A node that dies (power loss, `kill -9`) leaves its scenes tagged "In Process". At startup, every node releases claims older than `stale_claim_hours` (default 6 hours, judged by the scene's last update in Stash). A node that is still working refreshes its own claims every 90 minutes, so a long job is never mistaken for an abandoned one. Set it to `0` to turn this off and release claims by hand with `--clear-hashing-tags`.
 
+Use the same `stale_claim_hours` on every node. A node refreshes its claims on its own setting, but other nodes judge them by theirs: a node with `0` never refreshes, so a node with `6` would release its long jobs, and a node with a shorter setting can release claims that a node with a longer one has not refreshed yet.
+
 **If Stash goes away.** Requests time out instead of hanging. Temporary errors, including "database is locked", are retried. Between batches the node waits (10 s, doubling up to 5 min) and tries again. After 10 failures in a row it gives up with exit code 1.
 
 ---

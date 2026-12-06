@@ -41,6 +41,7 @@ os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config  # noqa: E402
 from helpers import ffmpeg_utils  # noqa: E402
 from helpers.paths import translate_path  # noqa: E402
+from helpers import phash_generator  # noqa: E402
 from helpers.phash_generator import compute_phash  # noqa: E402
 from helpers.stash_utils import stash  # noqa: E402
 from helpers.vaapi_utils import vaapi_available  # noqa: E402
@@ -134,7 +135,18 @@ def _hash_with(method, kwargs, path):
     if method == 'binary':
         proc = ffmpeg_utils.run([config.binary, '-json', path], timeout=900)
         return json.loads(proc.stdout.decode('utf-8'))['phash'].rjust(16, '0')
-    return compute_phash(path, **kwargs)['phash']
+    hw = kwargs.get('hw')
+    if hw and hw != 'cpu':
+        # Each GPU method is measured on its own: an earlier file's failures
+        # must not switch this one to software (the run-wide latch).
+        phash_generator._gpu_failures = 0
+        phash_generator._gpu_disabled = False
+    phash_generator.last_decoder = None
+    value = compute_phash(path, **kwargs)['phash']
+    if hw and hw != 'cpu' and phash_generator.last_decoder != hw:
+        # compute_phash fell back to software: that is not a result of this method
+        raise RuntimeError(f"{hw} decode failed; the phash came from software decode")
+    return value
 
 
 def cmd_run(args):
