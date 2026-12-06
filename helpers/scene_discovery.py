@@ -3,7 +3,9 @@
 import random
 
 import config
-from helpers.stash_utils import stash, pending_scene_filter, scene_matches_local_filters, get_total_scene_count
+from helpers.stash_utils import (
+    stash, pending_scene_filter, scene_matches_local_filters, get_total_scene_count, failed_this_run,
+)
 
 def discover_scenes(total_count=None):
     """
@@ -48,5 +50,7 @@ def discover_scenes(total_count=None):
         fragment="id files{id path fingerprints{value type}} paths{screenshot}"
     )
 
-    # Step 5: Safety net — the query already applied these filters
-    return [s for s in batch_scenes if scene_matches_local_filters(s)]
+    # Step 5: Safety net — the query already applied these filters — and skip
+    # scenes that already failed in this run (see stash_utils.mark_failed_this_run)
+    return [s for s in batch_scenes
+            if scene_matches_local_filters(s) and not failed_this_run(s['id'])]

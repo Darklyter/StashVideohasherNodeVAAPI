@@ -123,8 +123,9 @@ def process_scene(scene, index=None, total_batch=None, vaapi_supported=False, va
         print(f"[{_now()}] 🔍 Translated path: {filename}")
 
     if not os.path.exists(filename):
-        log_scene_failure(scene_id, filename_pretty, "file check", "File not found after translation")
-        tag_scene_error(scene_id, config.hashing_error_tag, "File not found after translation")
+        detail = f"File not found after translation (stash: '{stash_path}', local: '{filename}')"
+        log_scene_failure(scene_id, filename_pretty, "file check", detail)
+        tag_scene_error(scene_id, config.hashing_error_tag, detail)
         return result(False)
 
     # Another node may have picked the same random page — skip scenes it already claimed

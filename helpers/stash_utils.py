@@ -41,6 +41,21 @@ stash = _LazyStash()
 # Thread-safe error logging
 error_log_lock = threading.Lock()
 
+# Scenes that failed during this run. Normally an error tag keeps a failed scene
+# out of later batches, but if tagging fails too (Stash unreachable) or nothing
+# is written (--dry-run), the scene would be picked again and again. This set
+# is checked when a batch is chosen, so each scene is tried at most once per run.
+_failed_this_run = set()
+_failed_this_run_lock = threading.Lock()
+
+def mark_failed_this_run(scene_id):
+    with _failed_this_run_lock:
+        _failed_this_run.add(str(scene_id))
+
+def failed_this_run(scene_id):
+    with _failed_this_run_lock:
+        return str(scene_id) in _failed_this_run
+
 def _rotate_log_if_needed():
     """Rotate error_log_path if it exceeds error_log_max_mb. Called inside error_log_lock."""
     if config.error_log_max_mb <= 0:
@@ -191,11 +206,17 @@ def iter_scenes_with_files(page_size=100):
 # Tagging / updates
 # ─────────────────────────────────────────────
 def tag_scene_error(scene_id, error_tag, error_msg=None):
+    mark_failed_this_run(scene_id)
     if config.dry_run:
         print(f"[DRY RUN] Would tag scene {scene_id} with error tag {error_tag}")
         return
-    stash.update_scenes({"ids": [scene_id], "tag_ids": {"ids": error_tag, "mode": "ADD"}})
-    stash.update_scenes({"ids": [scene_id], "tag_ids": {"ids": config.hashing_tag, "mode": "REMOVE"}})
+    try:
+        stash.update_scenes({"ids": [scene_id], "tag_ids": {"ids": error_tag, "mode": "ADD"}})
+        stash.update_scenes({"ids": [scene_id], "tag_ids": {"ids": config.hashing_tag, "mode": "REMOVE"}})
+    except Exception as tag_err:
+        # Still log the original error below; the scene is skipped for the rest of this run
+        print(f"⚠️ Could not tag scene {scene_id} with error tag {error_tag} "
+              f"(skipping it for the rest of this run): {tag_err}")
     if error_msg:
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         _append_error_log(f"[{timestamp}] Scene {scene_id}: {error_msg}")
