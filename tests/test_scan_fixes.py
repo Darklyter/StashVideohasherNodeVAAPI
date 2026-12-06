@@ -268,6 +268,9 @@ def test_preview_falls_back_to_cpu_decode(monkeypatch, tmp_path):
 
     monkeypatch.setattr(ffmpeg_utils, 'run', fake_run)
     monkeypatch.setattr(ffmpeg_utils, 'probe_duration', lambda path: 600.0)
+    monkeypatch.setattr(ffmpeg_utils, 'probe_video_duration', lambda path: 600.0)
+    monkeypatch.setattr(ffmpeg_utils, 'probe_rotation', lambda path: 0)
+    monkeypatch.setattr(ffmpeg_utils, 'has_video_frames', lambda path: True)
     gen = PreviewVideoGenerator('/v/a.mp4', str(tmp_path / 'a.mp4'), 'abc', preview_clips=3,
                                 use_vaapi=True, vaapi_device='/dev/dri/renderD128')
     gen.temp_dir = str(tmp_path / 'clips')
@@ -297,6 +300,7 @@ def test_hw_extract_4k_uses_two_single_threaded_decoders_per_process(tmp_path, m
 
     monkeypatch.setattr(ffmpeg_utils, 'run', fake_run)
     monkeypatch.setattr(ffmpeg_utils, 'probe_frame_pixels', lambda path: 3840 * 2160)
+    monkeypatch.setattr(ffmpeg_utils, 'single_video_stream', lambda path: True)
     jobs = [(float(n), str(tmp_path / f'f{n}.bmp')) for n in range(5)]
     ffmpeg_utils.hw_extract_frames('video.mkv', jobs, 160, 'cuda')
     assert [cmd.count('-i') for cmd in commands] == [2, 2, 1]

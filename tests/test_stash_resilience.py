@@ -134,7 +134,8 @@ class TestMainLoopSurvivesStash(unittest.TestCase):
                   patch.object(main_mod.ffmpeg_utils, "clean_tmp"),
                   patch.object(config, "batch_sleep", 0),
                   patch.object(config, "once", False),
-                  patch.object(config, "dry_run", False)):
+                  patch.object(config, "dry_run", False),
+                  patch.object(main_mod, "release_stale_claims", return_value=[])):
             p.start()
             self.addCleanup(p.stop)
         ffmpeg_utils.shutdown_event.clear()

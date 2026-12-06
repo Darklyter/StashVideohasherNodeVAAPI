@@ -119,6 +119,8 @@ class TestRunTotalsAndStatus(unittest.TestCase):
              patch.object(main_mod, "get_total_scene_count", return_value=12), \
              patch.object(main_mod, "stale_claims", return_value=[("1", 0.5), ("2", 9.0)]), \
              patch.object(config, "stale_claim_hours", 6, create=True), \
+             patch.object(config, "hashing_tag", 101), patch.object(config, "hashing_error_tag", 102), \
+             patch.object(config, "cover_error_tag", 103), patch.object(config, "media_error_tag", 104, create=True), \
              patch("builtins.print") as out:
             self.assertEqual(main_mod.show_status(), 0)
         text = "\n".join(str(c.args[0]) for c in out.call_args_list)
