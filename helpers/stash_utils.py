@@ -10,6 +10,65 @@ import config
 from helpers.paths import is_excluded
 
 
+# Every Stash request gets a timeout, and temporary failures (Stash restarting,
+# a 5xx from a proxy, SQLite "database is locked") are retried with backoff.
+# All writes this tool makes (tag add/remove, set fingerprint, set cover) are
+# idempotent, so repeating one is safe. Longer outages are handled by the
+# caller (the main loop backs off and keeps going).
+STASH_TIMEOUT = (10, 300)              # (connect, read) seconds; per_page=-1 queries can be slow
+STASH_RETRY_DELAYS = (2, 5, 10, 20)    # waits between attempts: 5 attempts over ~40 s
+
+
+class StashTemporaryError(Exception):
+    """A Stash response that is worth retrying (database locked, 5xx)."""
+
+
+def _is_temporary(exc):
+    import requests
+    return isinstance(exc, (StashTemporaryError, requests.exceptions.ConnectionError,
+                            requests.exceptions.Timeout))
+
+
+def _resilient_interface_class(base):
+    class ResilientStashInterface(base):
+        def _GQL(self, query, variables={}):
+            from helpers import ffmpeg_utils
+            session = self.s
+            if not getattr(session, "_phash_timeout", False):
+                plain_request = session.request
+
+                def request(method, url, **kwargs):
+                    kwargs.setdefault("timeout", STASH_TIMEOUT)
+                    return plain_request(method, url, **kwargs)
+                session.request = request
+                session._phash_timeout = True
+
+            for attempt, delay in enumerate(STASH_RETRY_DELAYS + (None,), start=1):
+                try:
+                    return super()._GQL(query, variables)
+                except Exception as e:
+                    if delay is None or not _is_temporary(e):
+                        raise
+                    print(f"⚠️ Stash request failed ({type(e).__name__}: {e}); "
+                          f"retrying in {delay}s (attempt {attempt}/{len(STASH_RETRY_DELAYS)})")
+                    if ffmpeg_utils.shutdown_event.wait(timeout=delay):
+                        raise
+
+        def _handle_GQL_response(self, response):
+            try:
+                content = response.json()
+            except ValueError:
+                content = {}
+            messages = [str((err or {}).get("message", "")) for err in content.get("errors") or []]
+            if any("database is locked" in m for m in messages):
+                raise StashTemporaryError("Stash database is locked")
+            if response.status_code >= 500:
+                raise StashTemporaryError(f"{response.status_code} {response.reason}")
+            return super()._handle_GQL_response(response)
+
+    return ResilientStashInterface
+
+
 class _LazyStash:
     """
     Connects to Stash on first use instead of at import time, so --help,
@@ -29,7 +88,7 @@ class _LazyStash:
                 }
                 if config.stash_api_key:
                     stash_config["apikey"] = config.stash_api_key
-                type(self)._instance = StashInterface(stash_config)
+                type(self)._instance = _resilient_interface_class(StashInterface)(stash_config)
             return self._instance
 
     def __getattr__(self, name):

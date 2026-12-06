@@ -17,8 +17,20 @@ from helpers.preview_video_generator import PreviewVideoGenerator
 from helpers.phash_generator import compute_phash
 from helpers.stash_utils import (
     claim_scene, release_scene, tag_scene_error, is_scene_claimed,
-    update_phash, update_cover, log_scene_failure
+    update_phash, update_cover, log_scene_failure, mark_failed_this_run
 )
+
+
+def _release_safely(scene_id, filename_pretty):
+    """
+    Release the claim without letting a Stash error replace the scene's real
+    result (or an in-flight shutdown). Stash calls already retry temporary errors.
+    """
+    try:
+        release_scene(scene_id)
+    except Exception as e:
+        log_scene_failure(scene_id, filename_pretty, "release",
+                          f"{e} (scene stays tagged in-process; stale claims are recovered automatically)")
 
 
 def _now():
@@ -136,7 +148,15 @@ def process_scene(scene, index=None, total_batch=None, vaapi_supported=False, va
     except Exception:
         pass  # The check is an optimisation; carry on if it fails
 
-    claim_scene(scene_id)
+    try:
+        claim_scene(scene_id)
+    except Exception as e:
+        # Usually a wrong tag id or Stash being unreachable. Don't pick this scene
+        # again in this run, and try to undo a claim that may have half-applied.
+        log_scene_failure(scene_id, filename_pretty, "claim", e)
+        mark_failed_this_run(scene_id)
+        _release_safely(scene_id, filename_pretty)
+        return result(False)
 
     try:
         performed_options = []
@@ -292,4 +312,4 @@ def process_scene(scene, index=None, total_batch=None, vaapi_supported=False, va
         return result(success)
 
     finally:
-        release_scene(scene_id)
+        _release_safely(scene_id, filename_pretty)

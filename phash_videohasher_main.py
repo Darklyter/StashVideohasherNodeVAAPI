@@ -207,11 +207,16 @@ def process_marker(marker_data, index, total, vaapi_supported, vaapi_device):
         return {'success': False, 'elapsed_time': time.time() - start_time, 'marker_id': marker_id}
 
 
-def run_batch(items, worker, desc, unit, timeout, vaapi_supported, vaapi_device):
+def run_batch(items, worker, desc, unit, warn_after, vaapi_supported, vaapi_device):
     """
     Run `worker(item, index, total, vaapi_supported, vaapi_device)` for every item
     on the thread pool, record statistics and print the batch summary.
     Returns promptly once shutdown is requested.
+
+    Every item's real result is recorded. Nothing here can stop a running worker,
+    so there is no per-item time limit: hangs are prevented by the timeouts on
+    each ffmpeg command and each Stash request. `warn_after` (seconds) only
+    prints a notice for an item that is still running.
     """
     batch_stats.start_batch(len(items))
     executor = ThreadPoolExecutor(max_workers=config.max_workers)
@@ -227,17 +232,16 @@ def run_batch(items, worker, desc, unit, timeout, vaapi_supported, vaapi_device)
         else:
             iterator = futures
 
-        for future in iterator:
-            waited = 0.0
-            while not future.done() and not shutdown_event.is_set() and waited < timeout:
+        for idx, future in enumerate(iterator, start=1):
+            waited, warned = 0.0, False
+            while not future.done() and not shutdown_event.is_set():
                 wait_futures([future], timeout=0.5)
                 waited += 0.5
+                if not warned and waited >= warn_after:
+                    print(f"⏳ {unit.capitalize()} #{idx} still running after {int(waited) // 60} min {int(waited) % 60} s...")
+                    warned = True
             if shutdown_event.is_set():
                 break
-            if not future.done():
-                print(f"⚠️ {unit.capitalize()} processing timed out after {timeout // 60} minutes")
-                batch_stats.record_failure()
-                continue
             try:
                 result = future.result()
             except ShutdownRequested:
@@ -281,28 +285,32 @@ def run_standalone(args, vaapi_supported, vaapi_device):
     if args.standalone_sprites:
         from helpers.sprite_discovery import iter_missing_sprites
         print("🖼️ Discovering scenes missing sprites...")
-        sources.append(dict(items=iter_missing_sprites(), size=args.sprite_batch_size or 25,
+        sources.append(dict(scan=iter_missing_sprites, size=args.sprite_batch_size or 25,
                             worker=process_sprite, desc="🖼️ Generating Sprites", unit="sprite",
                             timeout=600, what="scenes needing sprites", done="✅ All scenes have sprites"))
 
     if args.standalone_previews:
         from helpers.preview_discovery import iter_missing_previews
         print("🎞️ Discovering scenes missing previews...")
-        sources.append(dict(items=iter_missing_previews(), size=args.preview_batch_size or 25,
+        sources.append(dict(scan=iter_missing_previews, size=args.preview_batch_size or 25,
                             worker=process_preview, desc="🎞️ Generating Previews", unit="preview",
                             timeout=600, what="scenes needing previews", done="✅ All scenes have previews"))
 
     if args.standalone_markers:
         from helpers.marker_discovery import discover_missing_markers
-        print("🎯 Discovering scenes with markers needing media generation...")
-        by_scene = {}
-        for marker in discover_missing_markers():
-            by_scene.setdefault(marker['scene_id'], []).append(marker)
-        # One item per scene, so every marker of a scene stays in the same batch
-        sources.append(dict(items=iter(by_scene.values()), size=config.marker_batch_size, grouped=True,
+
+        def scan_markers():
+            print("🎯 Discovering scenes with markers needing media generation...")
+            by_scene = {}
+            for marker in discover_missing_markers():
+                by_scene.setdefault(marker['scene_id'], []).append(marker)
+            # One item per scene, so every marker of a scene stays in the same batch
+            return iter(by_scene.values())
+        sources.append(dict(scan=scan_markers, size=config.marker_batch_size, grouped=True,
                             worker=process_marker, desc="🎯 Processing Markers", unit="marker",
                             timeout=300, what="markers needing generation", done="✅ All markers have required media"))
 
+    outage = StashOutage()
     while not shutdown_event.is_set():
         ffmpeg_utils.clean_tmp()
         work_found = False
@@ -310,7 +318,21 @@ def run_standalone(args, vaapi_supported, vaapi_device):
         for source in sources:
             if shutdown_event.is_set() or source.get('exhausted'):
                 continue
-            batch = list(islice(source['items'], source['size']))
+            try:
+                if source.get('items') is None:
+                    source['items'] = source['scan']()
+                batch = list(islice(source['items'], source['size']))
+            except ShutdownRequested:
+                break
+            except Exception as e:
+                # A scan that raised cannot continue; start it again after the wait.
+                # Finished items are skipped by the scan (their files exist now).
+                source['items'] = None
+                work_found = True
+                if not outage.failed(e, f"looking for {source['what']}"):
+                    return 1 if outage.failures >= StashOutage.MAX_FAILURES else 0
+                continue
+            outage.succeeded()
             if source.get('grouped'):
                 batch = [marker for group in batch for marker in group]
             if not batch:
@@ -332,49 +354,92 @@ def run_standalone(args, vaapi_supported, vaapi_device):
             break
         if sleep_between_batches():
             break
+    return 0
+
+
+class StashOutage:
+    """
+    Backoff for Stash errors between batches (Stash restarting, database locked
+    for longer than the per-request retries cover). The node waits and tries
+    again instead of exiting; after MAX_FAILURES in a row it gives up.
+    """
+    FIRST_WAIT, MAX_WAIT, MAX_FAILURES = 10, 300, 10
+
+    def __init__(self):
+        self.failures = 0
+
+    def succeeded(self):
+        self.failures = 0
+
+    def failed(self, error, what):
+        """Report the error and wait. Returns False when the caller should stop."""
+        self.failures += 1
+        if self.failures >= self.MAX_FAILURES:
+            print(f"[{_now()}] ❌ Stash error while {what}: {error}. "
+                  f"Giving up after {self.failures} failures in a row.")
+            return False
+        delay = min(self.FIRST_WAIT * 2 ** (self.failures - 1), self.MAX_WAIT)
+        print(f"[{_now()}] ⚠️ Stash error while {what}: {error}. Retrying in {delay}s "
+              f"({self.failures}/{self.MAX_FAILURES})...")
+        return not shutdown_event.wait(timeout=delay)
 
 
 def run_scenes(args, vaapi_supported, vaapi_device):
-    """Default mode: phash + cover (+ sprite / preview / markers) for scenes missing a phash."""
+    """
+    Default mode: phash + cover (+ sprite / preview / markers) for scenes missing a phash.
+    Returns the process exit code.
+    """
     retry_queue = None
     empty_pages = 0
+    outage = StashOutage()
 
     while not shutdown_event.is_set():
         ffmpeg_utils.clean_tmp()
 
-        if args.retry_errors:
-            # Take one snapshot of the error scenes and work through it; scenes that
-            # fail again are re-tagged but not retried again in this run.
-            if retry_queue is None:
-                print("🔄 Fetching scenes with error tags for retry...")
-                retry_queue = list(get_error_scenes() or [])
-                if not retry_queue:
-                    print("✅ No error scenes to retry. Exiting.")
+        try:
+            if args.retry_errors:
+                # Take one snapshot of the error scenes and work through it; scenes that
+                # fail again are re-tagged but not retried again in this run.
+                if retry_queue is None:
+                    print("🔄 Fetching scenes with error tags for retry...")
+                    retry_queue = list(get_error_scenes() or [])
+                    if not retry_queue:
+                        print("✅ No error scenes to retry. Exiting.")
+                        break
+                scenes = retry_queue[:config.per_page]
+                if not scenes:
+                    print("✅ Finished retrying error scenes. Exiting.")
                     break
-            scenes = retry_queue[:config.per_page]
-            del retry_queue[:config.per_page]
-            if not scenes:
-                print("✅ Finished retrying error scenes. Exiting.")
-                break
-            total_database = len(scenes) + len(retry_queue)
-            # Clear error tags so they can be reprocessed
-            clear_error_tags([s['id'] for s in scenes])
-        else:
-            total_database = get_total_scene_count()
-            if total_database == 0:
-                print("✅ No scenes to process. Exiting.")
-                break
-            scenes = discover_scenes(total_database)
-            if not scenes:
-                # Another node emptied the page between the count and the fetch
-                empty_pages += 1
-                if empty_pages >= 5:
-                    print("✅ No scenes to process right now. Exiting.")
+                # Clear error tags so they can be reprocessed. Only take the slice off
+                # the queue once that worked (clearing a tag twice is harmless).
+                clear_error_tags([s['id'] for s in scenes])
+                del retry_queue[:config.per_page]
+                total_database = len(scenes) + len(retry_queue)
+            else:
+                total_database = get_total_scene_count()
+                if total_database == 0:
+                    print("✅ No scenes to process. Exiting.")
                     break
-                if shutdown_event.wait(timeout=2):
-                    break
+                scenes = discover_scenes(total_database)
+        except ShutdownRequested:
+            break
+        except Exception as e:
+            if outage.failed(e, "choosing the next batch"):
                 continue
-            empty_pages = 0
+            return 1 if outage.failures >= StashOutage.MAX_FAILURES else 0
+        outage.succeeded()
+
+        if not scenes:
+            # Another node emptied the page between the count and the fetch, or
+            # every scene on it already failed in this run
+            empty_pages += 1
+            if empty_pages >= 5:
+                print("✅ No scenes to process right now. Exiting.")
+                break
+            if shutdown_event.wait(timeout=2):
+                break
+            continue
+        empty_pages = 0
 
         print(f"[{_now()}] 🎯 Selected page with {len(scenes)} scenes (out of {total_database} total)")
         run_batch(scenes, process_scene, "📦 Processing Batch", "scene", 600, vaapi_supported, vaapi_device)
@@ -384,8 +449,13 @@ def run_scenes(args, vaapi_supported, vaapi_device):
         if config.once:
             print("✅ Finished single batch. Exiting due to --once flag.")
             break
+        if config.dry_run:
+            # Nothing was written, so the same scenes would be picked again forever
+            print("✅ Dry run: finished one simulated batch. Exiting.")
+            break
         if sleep_between_batches():
             break
+    return 0
 
 
 def main():
@@ -604,10 +674,8 @@ def _run(args):
             return 1
 
     if args.standalone_sprites or args.standalone_previews or args.standalone_markers:
-        run_standalone(args, vaapi_supported, vaapi_device)
-    else:
-        run_scenes(args, vaapi_supported, vaapi_device)
-    return 0
+        return run_standalone(args, vaapi_supported, vaapi_device)
+    return run_scenes(args, vaapi_supported, vaapi_device)
 
 
 if __name__ == '__main__':
