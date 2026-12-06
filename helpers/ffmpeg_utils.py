@@ -331,6 +331,29 @@ def probe_video_duration(video_path, timeout=60):
     return container
 
 
+def single_video_stream(video_path, timeout=60):
+    """
+    True when the file has exactly one video stream that is not attached cover
+    art, and it is the first video stream (so '-map 0:v:0' picks the same stream
+    ffmpeg would pick by default). False when unsure.
+    """
+    try:
+        result = run(
+            [config.ffprobe, '-v', 'error', '-select_streams', 'v',
+             '-show_entries', 'stream=index:stream_disposition=attached_pic', '-of', 'csv=p=0', video_path],
+            timeout=timeout, check=False,
+        )
+    except ShutdownRequested:
+        raise
+    except Exception:
+        return False
+    streams = [line.split(',') for line in result.stdout.decode('utf-8', errors='replace').split() if line]
+    if not streams:
+        return False
+    real = [s for s in streams if len(s) < 2 or s[1] != '1']
+    return len(real) == 1 and real[0] is streams[0]
+
+
 def has_video_frames(path, timeout=60):
     """True when `path` has a video stream with at least one packet."""
     try:
@@ -510,6 +533,12 @@ def hw_extract_frames(video_path, jobs, width, hw, device=None, gpu_scale=False,
     else:
         raise ValueError(f"Unknown hardware decoder: {hw!r}")
     vf = gpu_vf if gpu_scale else f'scale={width}:-2'
+
+    # The GPU path must take the stream ffmpeg would choose by itself (as the
+    # software path and Stash's binary do). That is only certain for files with
+    # a single real video stream; otherwise let the caller fall back to software.
+    if not single_video_stream(video_path):
+        raise RuntimeError("several video streams (or cover art first): using software decode")
 
     per_process = hw_frames_per_process(probe_frame_pixels(video_path))
     for start in range(0, len(jobs), per_process):

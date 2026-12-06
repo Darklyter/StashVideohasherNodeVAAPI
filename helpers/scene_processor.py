@@ -14,7 +14,6 @@ from helpers import ffmpeg_utils
 from helpers.paths import translate_path
 from helpers.video_sprite_generator import VideoSpriteGenerator
 from helpers.preview_video_generator import PreviewVideoGenerator
-from helpers.phash_generator import compute_phash
 from helpers.stash_utils import (
     claim_scene, release_scene, tag_scene_error, is_scene_claimed,
     update_phash, update_cover, log_scene_failure, mark_failed_this_run,
@@ -35,6 +34,8 @@ def _compute_phash(path, vaapi_supported, vaapi_device):
     if config.phash_backend == "binary":
         proc = ffmpeg_utils.run([config.binary, '-json', path], timeout=300)
         return phash_from_binary_output(proc.stdout)
+    # Imported here: the internal backend needs numpy/scipy, the binary does not
+    from helpers.phash_generator import compute_phash
     return compute_phash(path, vaapi_device=vaapi_device if vaapi_supported else None)['phash']
 
 

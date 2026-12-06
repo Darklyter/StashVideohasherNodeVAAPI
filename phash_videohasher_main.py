@@ -653,6 +653,18 @@ def _run(args):
     if vaapi_supported and vaapi_device is None:
         vaapi_device = '/dev/dri/renderD128'
 
+    # Auto-detected VAAPI must actually encode; otherwise use software (or NVENC)
+    # instead of failing the health check and aborting every run. VAAPI forced
+    # with --vaapi is left to the health check, which reports the failure.
+    if vaapi_supported and vaapi_override is not True and not config.windows:
+        from helpers.health_check import check_vaapi_encoding
+        ok, message = check_vaapi_encoding(vaapi_device)
+        if not ok:
+            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] ⚠️ VAAPI on {vaapi_device} cannot encode "
+                  f"({message}); continuing without VAAPI.")
+            vaapi_supported = False
+            vaapi_device = None
+
     # Step 3: Apply hw_priority when both VAAPI and NVENC are configured
     if vaapi_supported and config.nvenc and config.hw_priority == "nvenc":
         vaapi_supported = False

@@ -155,6 +155,10 @@ def _extract_frame(video_path, timestamp):
     tmp = ffmpeg_utils.tmp_path(f'phash_{os.getpid()}_{threading.get_ident()}.bmp')
     try:
         ffmpeg_utils.run(_frame_command(video_path, timestamp, tmp), timeout=60)
+        if not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
+            # ffmpeg exits 0 without a frame when the timestamp is past the last
+            # decodable frame; say so instead of a confusing 'file not found'
+            raise RuntimeError(f"ffmpeg produced no frame at {timestamp:.1f}s (past the end of the video stream?)")
         with Image.open(tmp) as img:
             return img.copy()
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
@@ -164,6 +168,34 @@ def _extract_frame(video_path, timestamp):
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+
+
+# GPU decode failures are reported (once, then only when verbose), and after
+# GPU_FAILURE_LIMIT failures in a row the GPU is not used for phashes for the
+# rest of the run: a broken driver would otherwise cost a failed GPU attempt
+# (up to its timeout) on every file. A success resets the count.
+GPU_FAILURE_LIMIT = 5
+_gpu_lock = threading.Lock()
+_gpu_failures = 0
+_gpu_disabled = False
+_gpu_reported = False
+
+
+def _gpu_result(hw, error):
+    global _gpu_failures, _gpu_disabled, _gpu_reported
+    with _gpu_lock:
+        if error is None:
+            _gpu_failures = 0
+            return
+        _gpu_failures += 1
+        detail = ffmpeg_utils.error_detail(error)
+        if not _gpu_reported or config.verbose:
+            print(f"⚠️ {hw} decode failed for a phash, using software for that file: {detail}")
+            _gpu_reported = True
+        if _gpu_failures >= GPU_FAILURE_LIMIT and not _gpu_disabled:
+            _gpu_disabled = True
+            print(f"⚠️ {hw} decode failed {_gpu_failures} times in a row; phashes use software decode "
+                  f"for the rest of this run.")
 
 
 def _build_sprite(video_path, duration, hw=None, device=None, gpu_scale=False):
@@ -179,8 +211,14 @@ def _build_sprite(video_path, duration, hw=None, device=None, gpu_scale=False):
     if hw:
         try:
             frames = _extract_frames_hw(video_path, timestamps, hw, device, gpu_scale)
-        except Exception:
-            frames = []  # codec the GPU cannot decode, or out of GPU memory — use software
+            _gpu_result(hw, None)
+        except ffmpeg_utils.ShutdownRequested:
+            raise
+        except Exception as e:
+            # Codec the GPU cannot decode, several video streams, out of GPU
+            # memory... — use software for this file
+            _gpu_result(hw, e)
+            frames = []
     if not frames:
         frames = [_extract_frame(video_path, ts) for ts in timestamps]
 
@@ -255,8 +293,14 @@ def compute_phash(video_path, vaapi_device=None, hw=None, device=None, gpu_scale
             hw, device = 'cuda', config.cuda_device
     elif hw == 'cpu':
         hw = None
+    if hw and _gpu_disabled:
+        hw = None
     if gpu_scale is None:
         gpu_scale = bool(config.phash_gpu_scale)
+    # GPU scaling skips ffmpeg's autorotation, which would hash a phone video
+    # sideways (a completely different phash than Stash's). Scale on the CPU.
+    if hw and gpu_scale and ffmpeg_utils.probe_rotation(video_path):
+        gpu_scale = False
 
     duration = _get_duration(video_path)
     if duration <= 0:
