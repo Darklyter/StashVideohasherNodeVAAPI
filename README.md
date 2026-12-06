@@ -254,6 +254,8 @@ python phash_videohasher_main.py --images --once --image-batch-size 5 --verbose 
 | `"alternate"` (default) | One image batch after every scene batch, so new videos never wait behind a big image backlog |
 | `"after"` | Image batches only once no scene needs work |
 
+In both modes, once the scenes run out, the node checks for new scenes before every image batch and does them first.
+
 With `--once`, a run does one scene batch, plus one image batch in `alternate` mode. `--retry-errors` and `--filemask` runs are scenes only.
 
 **How it works.**
@@ -261,7 +263,7 @@ With `--once`, a run does one scene batch, plus one image batch in `alternate` m
 - **Finding work.** Stash can't filter images by "has no phash", so each node reads the library page by page in id order, starting at a random place. A page of 1,000 images takes about 0.2 s, so a full pass over a big library takes a few hours of queries.
 - **Galleries are the unit of work.** The node tags the gallery "In Process" (one write for all its images), reads its images straight out of the zip (or the folder) over the network, and stores the results in a few batched requests. Images that are in no gallery are done in small groups without a claim.
 - **Workers.** Hashing runs in worker processes: CPU cores − 1 by default, at most one per 1.5 GB of available memory (`image_workers` to set it). Images over 40 MP count as two or more workers while they run, so a gallery of 100 MP photos can't run the machine out of memory.
-- **Same results as Stash.** The phash follows Stash's decoder step for step. Checked against 231 images Stash hashed itself (0.7–108 MP): 230 identical, 1 off by 2 bits. Thumbnails go where Stash looks for them, `<generated>/thumbnails/<md5[0:2]>/<md5[2:4]>/<md5>_640.jpg`, at JPEG quality 70 with metadata stripped, like Stash's own. GIFs and animated WebPs get no thumbnail, as in Stash.
+- **Same results as Stash.** The phash follows Stash's decoder step for step. Checked against 231 images Stash hashed itself (0.7–108 MP): 230 identical, 1 off by 2 bits. Thumbnails go where Stash looks for them, `<generated>/thumbnails/<md5[0:2]>/<md5[2:4]>/<md5>_640.jpg`, at JPEG quality 70 with metadata stripped, like Stash's own. GIFs and animated WebPs get no thumbnail, as in Stash. Stash doesn't record which WebPs are animated, so each run reads an animated WebP's file again to find out (its phash is stored the first time).
 - **Failures.** An image whose phash fails gets `hashing_error_tag`, and one whose thumbnail fails gets `media_error_tag`. Each goes on the image, not the gallery, so one bad file doesn't flag a whole set.
 
 `image_fast_decode = True` hashes JPEGs from a 1/8-size decode: about 25 times faster on large photos, but about 1 in 10 hashes then differ from Stash's by 2–4 bits. That's fine for finding duplicates, but those hashes aren't identical to Stash's.

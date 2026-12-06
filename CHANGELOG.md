@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Settings: `image_paths` (limit to path prefixes), `image_batch_size` (default 20 galleries), `image_fast_decode` (1/8-size JPEG decode: much faster, about 1 in 10 hashes 2–4 bits off), `image_thumbnail_path` (default `thumbnails/` beside `preview_path`)
   - CLI: `--images`, `--generate-image-phash`, `--generate-image-thumbnails`, `--image-order`, `--image-batch-size`, `--image-workers`
   - `--status`, `--clear-error-tags` and `--clear-hashing-tags` cover galleries and images when image work is enabled
+  - Images with transparency hash like Go (colour premultiplied by alpha) and their thumbnails are flattened onto black; 16-bit grayscale images are not clipped to white; MPO files are read as JPEGs, and APNG, MPO and multi-page TIFF get a thumbnail of their first frame
+  - New scenes that arrive while images run are done before the next image batch, in both `image_order` modes
 - **`tools/image_phash_compare.py`** - Read-only check of the image phash, and thumbnail sizes, against what Stash generated
 
 ## [1.5.2] - 2026-12-06

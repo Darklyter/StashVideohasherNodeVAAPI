@@ -62,7 +62,7 @@ Both modes feed batches of work items into the same thread-pool runner, and ever
    - `--clear-hashing-tags`: remove `hashing_tag` from every scene, including live claims of other nodes. On a terminal it asks for `yes` first.
 4. **Dry run:** the health check is skipped, but `check_tags()` still runs, because wrong tag ids would make every claim fail. Any problem exits with 1.
 5. **Otherwise the health check runs** and a failure aborts the run with 1.
-6. **Dispatch:** `run_standalone()` if any `--standalone-*` flag is set, else `run_scenes()`. `--generate-markers` is not a standalone mode; it only adds markers to integrated processing.
+6. **Dispatch:** `run_standalone()` if any `--standalone-*` flag is set, else `run_images()` with `--images`, else `run_scenes()`. `--generate-markers` is not a standalone mode; it only adds markers to integrated processing.
 
 ### Health check
 
@@ -74,8 +74,9 @@ Both modes feed batches of work items into the same thread-pool runner, and ever
 | Stash Tags | `check_tags()`: each tag id set, all distinct, each known to Stash (`findTag`) |
 | PHash Backend | binary exists and is executable, or numpy/scipy import for the internal backend |
 | FFmpeg/FFprobe | `-version` of both |
-| Output Paths | sprite/preview/marker paths exist and are writable: for a standalone run, those of the modes being run; otherwise those whose `generate_*` is on |
+| Output Paths | sprite/preview/marker/image thumbnail paths exist and are writable: for a standalone run, those of the modes being run; for `--images`, `image_thumbnail_path` when thumbnails are on; otherwise those whose `generate_*` is on |
 | Temp Directory | a file can be written in this process's temp directory |
+| Image Support | only when image work is on: numpy, scipy and Pillow import |
 | VAAPI Device / VAAPI Encoding | only when VAAPI is in use: device readable/writable, and a real 1-second `h264_vaapi` test encode |
 | NVENC Encoding | only when NVENC is configured and VAAPI is not in use: a real `h264_nvenc` test encode |
 
@@ -95,15 +96,19 @@ loop until shutdown:
     on a Stash error: StashOutage backoff (10s doubling to 300s), give up after 10 in a row (exit 1)
     empty page: wait 2s and retry; exit after 5 empty pages in a row
     run_batch(scenes, process_scene, ..., warn_after=600)
+    once no scenes are left and images are still running: before each image batch,
+        count the scenes again and go back to scenes if more are waiting than when they stopped
     image batch (when image work is on): after every scene batch ("alternate"),
-                                         or only once no scenes are left ("after")
+                                         or only once no scenes are left ("after");
+        image Stash errors have their own StashOutage count, and a retried batch
+        still counts as a batch for --once and dry runs
     end when no scenes are left and the image pass is finished (or images are off)
     stop on --once, on a dry run (nothing was written, so the same scenes would be picked again) or on shutdown
     sleep batch_sleep seconds (interruptible)
 print run totals (scenes, images), return exit code
 ```
 
-With image work on, "no scenes left" no longer ends the run: it sets `scenes_done` and the loop carries on with image batches until the image pass is finished. `--retry-errors` and `--filemask` runs do no image work.
+With image work on, "no scenes left" no longer ends the run: it sets `scenes_done` and the loop carries on with image batches until the image pass is finished. New scenes that arrive meanwhile take over again before the next image batch. `--retry-errors` and `--filemask` runs do no image work.
 
 ### Discovery (`helpers/scene_discovery.py`)
 
@@ -203,7 +208,7 @@ Enabled by `generate_image_phash` and/or `generate_image_thumbnails`; run by `--
 
 - **`helpers/image_discovery.py`** finds work. Stash cannot filter images by a missing phash (its image `phash_distance` filter is an inner join, so `IS_NULL` matches nothing), so `iter_work_units()` reads the library in pages of 1,000 images in id order (keyset paging: `id > cursor`, then `id BETWEEN 1 AND start-1` after wrapping), from a random start id, once per run. `image_jobs()` decides per image file: a phash when it has none and the image lacks `hashing_error_tag`; a thumbnail when the image is larger than 640 px, not a GIF, its primary file's md5 has no thumbnail on disk yet and the image lacks `media_error_tag()`. `image_paths` and `excluded_paths` are applied server-side (path regex) and checked again here. A work unit is `("gallery", id)` — yielded once per run, its jobs fetched again by `gallery_jobs()` after the claim — or `("loose", folder_or_zip, jobs)` for images in no gallery.
 - **`helpers/image_processor.py`** runs batches (`ImageWork.run_batch`). For `image_batch_size` units: claim each gallery (`claim_gallery`: skip if another node holds it), fetch its jobs, then feed every job of the batch to a `ProcessPoolExecutor` (spawn context; the main process has threads). A job counts as `1 + pixels // 40 MP` of the pool's `worker_count()` slots, so very large images run with fewer neighbours. When the last job of a unit returns: `set_phashes()` stores its phashes (aliased `fileSetFingerprints` calls, 100 per request), `tag_images_error()` tags failures (phash → `hashing_error_tag`, thumbnail → `media_error_tag()`, logged to the error log) and the gallery is released. On shutdown, completed results are still stored and every claim is released. A worker that dies (`BrokenProcessPool`) loses its in-flight jobs without error tags; new workers are started.
-- **`helpers/image_hash.py`** runs in the workers and does not import `config` or talk to Stash. `read_source()` reads a zip member (a per-process cache of open zips; member names are matched also in the spellings a zip without the UTF-8 flag can have) or a plain file. `phash_image()` follows Go: a 3-component JPEG decodes to `*image.YCbCr`, so the Y/Cb/Cr planes are resized with nfnt bilinear (`resize64`, the same integer arithmetic as the sprite hash, one filter tap at a time so a 100 MP image needs no large temporaries) and each 64×64 pixel is converted with Go's `color.YCbCr.RGBA()` before `pixel2Gray` (`gray_from_ycbcr`). Other formats go through RGB like the sprite hash. EXIF orientation is ignored, as in Go. `image_fast_decode` uses a libjpeg 1/8 draft decode first. `thumbnail_jpeg()` makes the 640 px JPEG (draft decode, EXIF rotation applied, quality 70, no metadata) and `write_atomic()` writes it to `<image_thumbnail_path>/<md5[0:2]>/<md5[2:4]>/<md5>_640.jpg`; in a dry run it is made but not written.
+- **`helpers/image_hash.py`** runs in the workers and does not import `config` or talk to Stash. `read_source()` reads a zip member (a per-process cache of open zips; member names are matched also in the spellings a zip without the UTF-8 flag can have) or a plain file. `phash_image()` follows Go: a 3-component JPEG decodes to `*image.YCbCr`, so the Y/Cb/Cr planes are resized with nfnt bilinear (`resize64`, the same integer arithmetic as the sprite hash, one filter tap at a time so a 100 MP image needs no large temporaries) and each 64×64 pixel is converted with Go's `color.YCbCr.RGBA()` before `pixel2Gray` (`gray_from_ycbcr`). MPO files are read as their first JPEG. Images with transparency are premultiplied (`c * a / 255`) before the resize, as nfnt does for Go's `*image.NRGBA`, so colour hidden under transparent pixels does not count. 16-bit grayscale is resized at 16 bits (nfnt's `Gray16` path) before `pixel2Gray`. Other formats go through RGB like the sprite hash; multi-frame files use their first frame. EXIF orientation is ignored, as in Go. `image_fast_decode` uses a libjpeg 1/8 draft decode first. `thumbnail_jpeg()` makes the 640 px JPEG (draft decode, EXIF rotation applied, transparency flattened onto black like vips, 16-bit grayscale scaled to 8 bits, quality 70, no metadata; none for GIFs and animated WebPs, the first frame of other multi-frame files) and `write_atomic()` writes it to `<image_thumbnail_path>/<md5[0:2]>/<md5[2:4]>/<md5>_640.jpg`; in a dry run it is made but not written.
 
 Checked against Stash's own image phashes on 231 images (0.7–108 MP): 230 identical, 1 off by 2 bits; RGB-first resizing (the sprite order) gave 221 identical. `tools/image_phash_compare.py` repeats that check on any library.
 

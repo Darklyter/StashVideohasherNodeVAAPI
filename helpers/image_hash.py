@@ -82,22 +82,25 @@ def _weights(src_len, dst_len):
     return coeffs, offsets, flen
 
 
-def _resize_pass(arr, dst_len):
-    """One horizontal pass over (h, w, 3) uint8; returns (dst_len, h, 3), transposed like nfnt."""
-    h, w = arr.shape[:2]
+def _resize_pass(arr, dst_len, maximum):
+    """One horizontal pass over (h, w, c); returns (dst_len, h, c), transposed like nfnt."""
+    h, w, channels = arr.shape
     coeffs, offsets, flen = _weights(w, dst_len)
     idx = np.clip(offsets[:, None] + np.arange(flen)[None, :], 0, w - 1)
-    acc = np.zeros((h, dst_len, 3), np.int64)
-    # One tap at a time: memory stays at h x 64 x 3 even for 100 MP images
+    acc = np.zeros((h, dst_len, channels), np.int64)
+    # One tap at a time: memory stays at h x 64 x c even for 100 MP images
     for i in range(flen):
         acc += arr[:, idx[:, i], :].astype(np.int64) * coeffs[None, :, i, None]
-    out = np.clip(acc // coeffs.sum(axis=1)[None, :, None], 0, 255).astype(np.uint8)
-    return out.transpose(1, 0, 2)
+    out = np.clip(acc // coeffs.sum(axis=1)[None, :, None], 0, maximum)
+    return out.astype(np.uint8 if maximum == 255 else np.uint16).transpose(1, 0, 2)
 
 
-def resize64(arr):
-    """nfnt/resize Bilinear to 64x64 for a (h, w, 3) uint8 array (any 3 channels)."""
-    return _resize_pass(_resize_pass(arr, 64), 64)
+def resize64(arr, maximum=255):
+    """
+    nfnt/resize Bilinear to 64x64 for an (h, w, c) array: 8-bit channels
+    (maximum 255) or 16-bit ones (65535, nfnt's Gray16 path).
+    """
+    return _resize_pass(_resize_pass(arr, 64, maximum), 64, maximum)
 
 
 # ─────────────────────────────────────────────
@@ -139,11 +142,41 @@ def hash_from_gray(pixels):
     return f"{value:016x}"
 
 
+# MPO (camera 3D / multi-picture JPEG) starts with an ordinary JPEG, which is
+# what Go's decoder reads.
+_JPEG_FORMATS = ("JPEG", "MPO")
+_GRAY16_MODES = ("I", "I;16", "I;16B", "I;16L", "I;16N")
+
+
 def _is_ycbcr_jpeg(im):
     """True when Go would decode this file to *image.YCbCr (3-component JPEG, not Adobe RGB)."""
-    if im.format != "JPEG" or im.mode not in ("RGB", "YCbCr"):
+    if im.format not in _JPEG_FORMATS or im.mode not in ("RGB", "YCbCr"):
         return False
     return im.info.get("adobe_transform", 1) != 0
+
+
+def _has_alpha(im):
+    return im.mode in ("RGBA", "LA", "PA", "RGBa", "La") or "transparency" in im.info
+
+
+def _premultiplied_rgb(im):
+    """
+    RGB of an image with transparency, each channel multiplied by alpha the way
+    nfnt does for Go's *image.NRGBA (c * a / 255, integer). Go hashes these
+    values, so a hidden colour under a transparent pixel does not count.
+    Done in strips of rows to keep memory down on big images.
+    """
+    rgba = np.asarray(im.convert("RGBA"))
+    out = np.empty(rgba.shape[:2] + (3,), np.uint8)
+    for top in range(0, rgba.shape[0], 1024):
+        part = rgba[top:top + 1024].astype(np.uint16)
+        out[top:top + 1024] = part[..., :3] * part[..., 3:4] // 255
+    return out
+
+
+def _gray16_array(im):
+    """A 16-bit grayscale image (Pillow mode I / I;16) as an (h, w, 1) uint16 array."""
+    return np.clip(np.asarray(im).astype(np.int64), 0, 0xFFFF).astype(np.uint16)[..., None]
 
 
 def phash_image(data, fast=False):
@@ -155,9 +188,17 @@ def phash_image(data, fast=False):
         if im.mode != "YCbCr" or arr.ndim != 3:
             raise ValueError(f"unexpected JPEG decode mode {im.mode}")
         return hash_from_gray(gray_from_ycbcr(resize64(arr)))
-    if fast and im.format == "JPEG":
+    if fast and im.format in _JPEG_FORMATS:
         im.draft(im.mode, (FAST_DRAFT_SIZE, FAST_DRAFT_SIZE))
-    # Animated GIF/WebP: Go's image.Decode returns the first frame
+    # Multi-frame files (GIF, APNG, TIFF...): Go's image.Decode returns the first
+    # frame, which is the frame Pillow opens on
+    if im.mode in _GRAY16_MODES:
+        # 16-bit grayscale: Go resizes it as *image.Gray16, then pixel2Gray
+        # divides by 257 (red, green) and 256 (blue)
+        small = resize64(_gray16_array(im), 0xFFFF)[..., 0].astype(np.int64)
+        return hash_from_gray(0.299 * (small // 257) + 0.587 * (small // 257) + 0.114 * (small // 256))
+    if _has_alpha(im):
+        return hash_from_gray(gray_from_rgb8(resize64(_premultiplied_rgb(im))))
     rgb = im.convert("RGB")
     return hash_from_gray(gray_from_rgb8(resize64(np.asarray(rgb))))
 
@@ -165,14 +206,25 @@ def phash_image(data, fast=False):
 def thumbnail_jpeg(data):
     """640 px thumbnail of an encoded image (bytes), as JPEG bytes. Raises NotForThumbnail for animations."""
     im = Image.open(io.BytesIO(data))
-    if getattr(im, "is_animated", False):
-        raise NotForThumbnail("animated image")
-    if im.format == "JPEG":
+    # Stash makes none for GIFs and animated WebPs. Other multi-frame files
+    # (MPO, APNG, TIFF) get one of their first frame.
+    if im.format == "GIF" or (im.format == "WEBP" and getattr(im, "is_animated", False)):
+        raise NotForThumbnail(f"animated {im.format}")
+    if im.format in _JPEG_FORMATS:
         im.draft("RGB", (THUMB_SIZE, THUMB_SIZE))    # decode at the smallest scale still >= 640
     im = ImageOps.exif_transpose(im)
-    if im.mode != "RGB":
-        im = im.convert("RGB")
+    if im.mode in _GRAY16_MODES:
+        # 16-bit grayscale: scale to 8 bits (a plain convert clips it to white)
+        im = Image.fromarray((_gray16_array(im)[..., 0] // 257).astype(np.uint8), "L")
+    alpha = _has_alpha(im)
+    if im.mode != ("RGBA" if alpha else "RGB"):
+        im = im.convert("RGBA" if alpha else "RGB")
     im.thumbnail((THUMB_SIZE, THUMB_SIZE), Image.LANCZOS, reducing_gap=3.0)
+    if alpha:
+        # JPEG has no transparency: flatten onto black, as Stash's vips does
+        flat = Image.new("RGB", im.size)
+        flat.paste(im, mask=im.getchannel("A"))
+        im = flat
     out = io.BytesIO()
     im.save(out, "JPEG", quality=THUMB_QUALITY)       # no exif/icc passed on: metadata stripped
     return out.getvalue()

@@ -81,6 +81,41 @@ class TestHashArithmetic(unittest.TestCase):
         exif[0x0112] = 6
         self.assertEqual(image_hash.phash_image(_encode(img, exif=exif)), image_hash.phash_image(_encode(img)))
 
+    def test_transparent_pixels_hash_premultiplied_like_go(self):
+        # nfnt multiplies colour by alpha before resizing (*image.NRGBA): the
+        # colour hidden under transparent pixels must not change the hash
+        rgb = np.asarray(_noise(300, 200))
+        alpha = np.zeros((200, 300, 1), np.uint8)
+        alpha[:, 100:] = 255
+        alpha[:, 60:100] = 128
+        shown = np.concatenate([rgb, alpha], axis=2)
+        hidden = shown.copy()
+        hidden[:, :60, :3] = 255 - hidden[:, :60, :3]
+        h1 = image_hash.phash_image(_encode(Image.fromarray(shown, "RGBA"), "PNG"))
+        h2 = image_hash.phash_image(_encode(Image.fromarray(hidden, "RGBA"), "PNG"))
+        self.assertEqual(h1, h2)
+        premultiplied = (rgb.astype(np.uint16) * alpha // 255).astype(np.uint8)
+        expected = image_hash.hash_from_gray(image_hash.gray_from_rgb8(image_hash.resize64(premultiplied)))
+        self.assertEqual(h1, expected)
+
+    def test_16_bit_grayscale_is_not_clipped(self):
+        gray8 = np.asarray(_noise(300, 200).convert("L"))
+        gray16 = gray8.astype(np.uint16) * 257
+        h16 = image_hash.phash_image(_encode(Image.fromarray(gray16), "PNG"))
+        h8 = image_hash.phash_image(_encode(Image.fromarray(gray8, "L"), "PNG"))
+        white = image_hash.phash_image(_encode(Image.new("L", (300, 200), 255), "PNG"))
+        self.assertNotEqual(h16, white)
+        self.assertLessEqual(bin(int(h16, 16) ^ int(h8, 16)).count("1"), 2)
+
+    def test_mpo_hashes_like_its_first_jpeg(self):
+        first, second = _noise(400, 300, seed=1), _noise(400, 300, seed=2)
+        out = io.BytesIO()
+        first.save(out, "MPO", save_all=True, append_images=[second])
+        self.assertEqual(Image.open(io.BytesIO(out.getvalue())).format, "MPO")
+        jpeg = io.BytesIO()
+        first.save(jpeg, "JPEG")
+        self.assertEqual(image_hash.phash_image(out.getvalue()), image_hash.phash_image(jpeg.getvalue()))
+
     def test_huge_images_are_allowed(self):
         self.assertIsNone(Image.MAX_IMAGE_PIXELS)
 
@@ -113,6 +148,28 @@ class TestThumbnails(unittest.TestCase):
         frames[0].save(out, "WEBP", save_all=True, append_images=frames[1:])
         with self.assertRaises(image_hash.NotForThumbnail):
             image_hash.thumbnail_jpeg(out.getvalue())
+        out = io.BytesIO()
+        frames[0].save(out, "GIF")
+        with self.assertRaises(image_hash.NotForThumbnail):
+            image_hash.thumbnail_jpeg(out.getvalue())
+
+    def test_other_multi_frame_images_get_their_first_frame(self):
+        frames = [_noise(800, 700, seed=s) for s in (1, 2)]
+        for fmt in ("PNG", "MPO", "TIFF"):
+            out = io.BytesIO()
+            frames[0].save(out, fmt, save_all=True, append_images=frames[1:])
+            thumb = Image.open(io.BytesIO(image_hash.thumbnail_jpeg(out.getvalue())))
+            self.assertEqual(thumb.size, (640, 560), fmt)
+
+    def test_transparency_is_flattened_onto_black_and_16_bit_is_scaled(self):
+        rgba = np.full((700, 1000, 4), 255, np.uint8)
+        rgba[:, :500, 3] = 0              # left half transparent, hidden colour white
+        thumb = np.asarray(Image.open(io.BytesIO(image_hash.thumbnail_jpeg(_encode(Image.fromarray(rgba, "RGBA"), "PNG")))))
+        self.assertLess(thumb[:, :300].mean(), 10)
+        self.assertGreater(thumb[:, -300:].mean(), 245)
+        mid = Image.fromarray(np.full((700, 1000), 0x8000, np.uint16))
+        thumb = np.asarray(Image.open(io.BytesIO(image_hash.thumbnail_jpeg(_encode(mid, "PNG")))))
+        self.assertTrue(120 < thumb.mean() < 135)
 
 
 class _RawNameInfo(zipfile.ZipInfo):
@@ -297,6 +354,14 @@ class TestStashWrites(unittest.TestCase):
         self.assertEqual(inputs, [(("1", "2"), "102"), (("2",), "103")])
         self.assertIn("bulkImageUpdate", self.stash.call_GQL.call_args_list[0].args[0])
 
+    def test_dry_run_neither_tags_nor_logs(self):
+        self.stash.call_GQL.reset_mock()
+        with patch.object(stash_utils, "_append_error_log") as log, patch.object(config, "dry_run", True), \
+             patch("builtins.print"):
+            stash_utils.tag_images_error([("1", 102, "phash failed")])
+        log.assert_not_called()
+        self.stash.call_GQL.assert_not_called()
+
 
 class TestImageWork(unittest.TestCase):
     def setUp(self):
@@ -425,10 +490,11 @@ def _alive(pid):
 class TestNormalRunOrder(unittest.TestCase):
     """image_order: 'alternate' puts an image batch after every scene batch, 'after' waits for the scenes."""
 
-    def _run(self, order, scene_batches=2, image_batches=2, once=False):
+    def _run(self, order, scene_batches=2, image_batches=2, once=False, counts=None, image_error=False):
         import phash_videohasher_main as main_mod
         events = []
-        counts = iter([5] * scene_batches + [0])
+        # Scenes waiting, one value per get_total_scene_count call; 0 once used up
+        counts = iter(counts if counts is not None else [5] * scene_batches)
 
         class FakeImages:
             exhausted = False
@@ -437,6 +503,9 @@ class TestNormalRunOrder(unittest.TestCase):
                 self.left = image_batches
 
             def run_batch(self):
+                if image_error:
+                    events.append("image-error")
+                    raise ConnectionError("database is locked")
                 if self.left == 0:
                     self.exhausted = True
                     events.append("images-done")
@@ -454,11 +523,12 @@ class TestNormalRunOrder(unittest.TestCase):
              patch.object(config, "filemask", None), \
              patch.object(main_mod, "_normal_run_images", return_value=FakeImages()), \
              patch.object(main_mod, "_release_stale_claims"), \
-             patch.object(main_mod, "get_total_scene_count", side_effect=lambda: next(counts)), \
+             patch.object(main_mod, "get_total_scene_count", side_effect=lambda: next(counts, 0)), \
              patch.object(main_mod, "discover_scenes", return_value=[{"id": "1"}]), \
              patch.object(main_mod, "run_batch", side_effect=lambda *a, **k: events.append("scenes")), \
+             patch.object(main_mod.StashOutage, "FIRST_WAIT", 0), \
              patch.object(main_mod.ffmpeg_utils, "clean_tmp"), patch("builtins.print"):
-            main_mod.run_scenes(args, False, None)
+            self.exit_code = main_mod.run_scenes(args, False, None)
         return events
 
     def test_alternate(self):
@@ -471,6 +541,21 @@ class TestNormalRunOrder(unittest.TestCase):
         self.assertEqual(self._run("alternate", once=True), ["scenes", "images"])
         self.assertEqual(self._run("after", once=True), ["scenes"])
         self.assertEqual(self._run("after", scene_batches=0, once=True), ["images"])
+
+    def test_new_scenes_come_back_before_the_next_image_batch(self):
+        # 5 waiting, then none (images start), none, then 2 new ones arrive
+        events = self._run("after", image_batches=3, counts=[5, 0, 0, 2, 2])
+        self.assertEqual(events, ["scenes", "images", "images", "scenes", "images", "images-done"])
+
+    def test_image_error_still_honours_once(self):
+        self.assertEqual(self._run("alternate", once=True, image_error=True), ["scenes", "image-error"])
+
+    def test_image_errors_are_not_reset_by_working_scene_batches(self):
+        import phash_videohasher_main as main_mod
+        limit = main_mod.StashOutage.MAX_FAILURES
+        events = self._run("alternate", counts=[5] * (limit + 5), image_error=True)
+        self.assertEqual(events.count("image-error"), limit)
+        self.assertEqual(self.exit_code, 1)
 
     def test_images_mode_needs_image_work_enabled(self):
         import phash_videohasher_main as main_mod

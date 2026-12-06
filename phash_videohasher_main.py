@@ -624,11 +624,26 @@ def run_scenes(args, vaapi_supported, vaapi_device):
     retry_queue = None
     empty_pages = 0
     outage = StashOutage()
+    image_outage = StashOutage()      # its own count: a scene batch that works must not hide image errors
     images = _normal_run_images(args)
     scenes_done = False
+    scenes_left = 0                   # scenes waiting when scene work stopped
     try:
         while not shutdown_event.is_set():
             ffmpeg_utils.clean_tmp()
+
+            if scenes_done and images and not images.exhausted and not args.retry_errors:
+                # Videos added while images run are picked up before the next image batch
+                try:
+                    waiting = get_total_scene_count()
+                except ShutdownRequested:
+                    break
+                except Exception:
+                    waiting = None            # the image batch will report a Stash problem
+                if waiting is not None and waiting > scenes_left:
+                    print(f"[{_now()}] 🎬 {waiting} scene(s) waiting for a phash. Back to scenes.")
+                    scenes_done = False
+                    empty_pages = 0
 
             if not scenes_done:
                 scenes = None
@@ -655,6 +670,7 @@ def run_scenes(args, vaapi_supported, vaapi_device):
                         total_database = get_total_scene_count()
                         if total_database == 0:
                             scenes_done = True
+                            scenes_left = 0
                             print("✅ No scenes to process." + (" Continuing with images." if images else " Exiting."))
                         else:
                             scenes = discover_scenes(total_database)
@@ -673,6 +689,7 @@ def run_scenes(args, vaapi_supported, vaapi_device):
                         empty_pages += 1
                         if empty_pages >= 5:
                             scenes_done = True
+                            scenes_left = total_database
                             print("✅ No scenes to process right now." + (" Continuing with images." if images else " Exiting."))
                         else:
                             if shutdown_event.wait(timeout=2):
@@ -686,13 +703,12 @@ def run_scenes(args, vaapi_supported, vaapi_device):
             if shutdown_event.is_set():
                 break
             if images and not images.exhausted and (scenes_done or config.image_order == "alternate"):
-                result = _image_batch(images, outage)
-                if result == "stop":
-                    if outage.failures >= StashOutage.MAX_FAILURES:
+                # "retry" (a Stash error, already waited out) goes on like a batch,
+                # so --once and dry runs still stop and scenes keep their turn
+                if _image_batch(images, image_outage) == "stop":
+                    if image_outage.failures >= StashOutage.MAX_FAILURES:
                         return 1
                     break
-                if result == "retry":
-                    continue
             if scenes_done and (images is None or images.exhausted):
                 break
             if shutdown_event.is_set():

@@ -653,13 +653,15 @@ def set_phashes(pairs):
 def tag_images_error(failures):
     """
     Tag failed images: failures = [(image_id, error_tag, message), ...]. One request
-    per tag; each failure goes to the error log. A tagging error is reported, not raised.
+    per tag; each failure goes to the error log (not in a dry run, which writes
+    nothing). A tagging error is reported, not raised.
     """
     if not failures:
         return
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    for image_id, _, message in failures:
-        _append_error_log(f"[{timestamp}] Image {image_id}: {message}")
+    if not config.dry_run:
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        for image_id, _, message in failures:
+            _append_error_log(f"[{timestamp}] Image {image_id}: {message}")
     by_tag = {}
     for image_id, tag, _ in failures:
         by_tag.setdefault(tag, []).append(image_id)
