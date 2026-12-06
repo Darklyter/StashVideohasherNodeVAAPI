@@ -61,6 +61,13 @@ DEFAULTS = {
     "marker_preview_duration": 20,
     "marker_thumbnail_duration": 5,
     "marker_thumbnail_fps": 12,
+    "generate_image_phash": False,       # image phashes (Stash: Generate → Image phashes)
+    "generate_image_thumbnails": False,  # 640 px image thumbnails (Stash: Generate → Image thumbnails)
+    "image_order": "alternate",          # normal runs: "alternate" or "after" (images once no scenes are left)
+    "image_paths": [],                   # only images under these Stash path prefixes ([] = all)
+    "image_batch_size": 20,              # galleries (or loose-image folders) per image batch
+    "image_workers": None,               # image worker processes; None = CPU cores - 1, limited by memory
+    "image_fast_decode": False,          # JPEG phash from a 1/8-size decode: much faster, ~10% differ by 2-4 bits
 }
 
 REQUIRED = (
@@ -82,6 +89,10 @@ def apply_defaults():
     if not hasattr(config, "marker_path") and hasattr(config, "preview_path"):
         config.marker_path = os.path.dirname(os.path.normpath(config.preview_path))
         filled.append("marker_path")
+    # Image thumbnails live in <generated>/thumbnails, beside screenshots/
+    if not hasattr(config, "image_thumbnail_path") and hasattr(config, "preview_path"):
+        config.image_thumbnail_path = os.path.join(os.path.dirname(os.path.normpath(config.preview_path)), "thumbnails")
+        filled.append("image_thumbnail_path")
     return filled
 
 

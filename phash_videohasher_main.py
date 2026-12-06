@@ -21,7 +21,7 @@ from helpers.stash_utils import (
     media_error_tag, check_tags, claim_for_work, release_work, release_stale_claims, stale_claims
 )
 from helpers.health_check import run_health_check
-from helpers.statistics import batch_stats
+from helpers.statistics import batch_stats, image_stats, combined_exit_code
 
 _signal_count = 0
 
@@ -57,6 +57,19 @@ def apply_cli_args(args):
             sys.exit(1)
     if args.batch_sleep is not None:
         config.batch_sleep = max(0, args.batch_sleep)
+    if args.generate_image_phash:
+        config.generate_image_phash = True
+    if args.generate_image_thumbnails:
+        config.generate_image_thumbnails = True
+    if args.image_order:
+        config.image_order = args.image_order
+    for flag, value, target in (("--image-batch-size", args.image_batch_size, "image_batch_size"),
+                                ("--image-workers", args.image_workers, "image_workers")):
+        if value is not None:
+            if value < 1:
+                print(f"❌ {flag} must be at least 1 (got {value})")
+                sys.exit(1)
+            setattr(config, target, value)
     if args.filemask:
         config.filemask = args.filemask
     if args.nvenc:
@@ -402,11 +415,60 @@ def run_standalone(args, vaapi_supported, vaapi_device):
 
 
 def _finish_run():
-    """Print the whole-run total and return the exit code (1 when every item failed)."""
-    summary = batch_stats.run_summary()
-    if summary:
-        print(summary)
-    return batch_stats.run_exit_code()
+    """Print the whole-run totals and return the exit code (1 when every item failed)."""
+    for stats in (batch_stats, image_stats):
+        summary = stats.run_summary()
+        if summary:
+            print(summary)
+    return combined_exit_code(batch_stats, image_stats)
+
+
+def _images_enabled():
+    return bool(config.generate_image_phash or config.generate_image_thumbnails)
+
+
+def _image_batch(images, outage):
+    """
+    One image batch for run_scenes / run_images. Returns "worked", "done" (no image
+    work left), "retry" (Stash error, waited) or "stop" (shutdown or too many errors).
+    """
+    try:
+        worked = images.run_batch()
+    except ShutdownRequested:
+        return "stop"
+    except Exception as e:
+        return "retry" if outage.failed(e if str(e) else type(e).__name__, "looking for images") else "stop"
+    outage.succeeded()
+    return "worked" if worked else "done"
+
+
+def run_images(args):
+    """--images: image phash and/or thumbnails only. Returns the process exit code."""
+    from helpers.image_processor import ImageWork
+    images = ImageWork()
+    outage = StashOutage()
+    try:
+        while not shutdown_event.is_set():
+            result = _image_batch(images, outage)
+            if result == "stop":
+                if outage.failures >= StashOutage.MAX_FAILURES:
+                    return 1
+                break
+            if result == "retry":
+                continue
+            if result == "done" or shutdown_event.is_set():
+                break
+            if config.once:
+                print("✅ Finished single batch. Exiting due to --once flag.")
+                break
+            if config.dry_run:
+                print("✅ Dry run: finished one simulated batch. Exiting.")
+                break
+            if sleep_between_batches():
+                break
+    finally:
+        images.close()
+    return _finish_run()
 
 
 class StashOutage:
@@ -457,6 +519,15 @@ def show_status():
     names = {config.hashing_error_tag: "phash errors", config.cover_error_tag: "cover errors"}
     for tag in error_tags():
         print(f"  ❌ {names.get(tag, 'media errors')} (tag {tag}): {_tag_count(tag)}")
+    if _images_enabled():
+        from helpers.stash_utils import stale_gallery_claims, count_images_with_tag
+        galleries = stale_gallery_claims(0)
+        print(f"  🖼️ Galleries in process now: {len(galleries)}"
+              + (f" (oldest {max(age for _, age in galleries):.1f}h)" if galleries else ""))
+        image_names = {config.hashing_error_tag: "image phash errors"}
+        for tag in dict.fromkeys((config.hashing_error_tag, media_error_tag())):
+            print(f"  ❌ {image_names.get(tag, 'image thumbnail errors')} (tag {tag}): {count_images_with_tag(tag)}")
+        print("  ℹ️ Stash cannot count images without a phash; runs report what they did.")
     return 0
 
 
@@ -474,30 +545,50 @@ def _clear_error_tags_command():
     error_scenes = get_error_scenes()
     if not error_scenes:
         print("✅ No scenes with error tags found.")
-        return 0
-    scene_ids = [s['id'] for s in error_scenes]
-    print(f"🏷️  Clearing error tags from {len(scene_ids)} scenes...")
-    clear_error_tags(scene_ids)
-    print(f"✅ Cleared error tags from {len(scene_ids)} scenes.")
+    else:
+        scene_ids = [s['id'] for s in error_scenes]
+        print(f"🏷️  Clearing error tags from {len(scene_ids)} scenes...")
+        clear_error_tags(scene_ids)
+        print(f"✅ Cleared error tags from {len(scene_ids)} scenes.")
+    if _images_enabled():
+        from helpers.stash_utils import get_error_images, clear_image_error_tags
+        image_ids = get_error_images()
+        if image_ids:
+            print(f"🏷️  Clearing error tags from {len(image_ids)} images...")
+            clear_image_error_tags(image_ids)
+            print(f"✅ Cleared error tags from {len(image_ids)} images.")
+        else:
+            print("✅ No images with error tags found.")
     return 0
 
 
 def _clear_hashing_tags_command():
     print("🏷️  Fetching scenes with stuck in-process tags...")
-    hashing_scenes = get_hashing_scenes()
-    if not hashing_scenes:
-        print("✅ No scenes with stuck hashing tags found.")
+    scene_ids = [s['id'] for s in get_hashing_scenes() or []]
+    gallery_ids = []
+    if _images_enabled():
+        from helpers.stash_utils import get_hashing_galleries
+        gallery_ids = [g['id'] for g in get_hashing_galleries()]
+    if not scene_ids and not gallery_ids:
+        print("✅ No scenes with stuck hashing tags found." if not _images_enabled()
+              else "✅ No scenes or galleries with stuck hashing tags found.")
         return 0
-    scene_ids = [s['id'] for s in hashing_scenes]
-    print(f"⚠️ This releases ALL {len(scene_ids)} in-process claims, including scenes other nodes "
-          f"are working on right now. Claims older than {config.stale_claim_hours}h are released "
+    what = f"{len(scene_ids)} scene" + (f" and {len(gallery_ids)} gallery" if gallery_ids else "")
+    print(f"⚠️ This releases ALL {what} in-process claims, including work other nodes "
+          f"are doing right now. Claims older than {config.stale_claim_hours}h are released "
           f"automatically at the start of every run.")
     if sys.stdin.isatty() and input("Type 'yes' to continue: ").strip().lower() != "yes":
         print("Cancelled.")
         return 1
-    print(f"🏷️  Clearing hashing tag from {len(scene_ids)} scenes...")
-    clear_hashing_tags(scene_ids)
-    print(f"✅ Cleared hashing tag from {len(scene_ids)} scenes.")
+    if scene_ids:
+        print(f"🏷️  Clearing hashing tag from {len(scene_ids)} scenes...")
+        clear_hashing_tags(scene_ids)
+        print(f"✅ Cleared hashing tag from {len(scene_ids)} scenes.")
+    if gallery_ids:
+        from helpers.stash_utils import clear_gallery_hashing_tags
+        print(f"🏷️  Clearing hashing tag from {len(gallery_ids)} galleries...")
+        clear_gallery_hashing_tags(gallery_ids)
+        print(f"✅ Cleared hashing tag from {len(gallery_ids)} galleries.")
     return 0
 
 
@@ -511,78 +602,113 @@ def _release_stale_claims():
         print(f"⚠️ Could not check for stale in-process claims: {e}")
 
 
+def _normal_run_images(args):
+    """The ImageWork for a normal run, or None when images are off or the run is scene-specific."""
+    if not _images_enabled():
+        return None
+    if args.retry_errors or config.filemask:
+        print("ℹ️ Image work is skipped with --retry-errors and --filemask (scenes only).")
+        return None
+    from helpers.image_processor import ImageWork
+    return ImageWork()
+
+
 def run_scenes(args, vaapi_supported, vaapi_device):
     """
     Default mode: phash + cover (+ sprite / preview / markers) for scenes missing a phash.
+    With image work enabled, image batches run too (image_order): "alternate" = one
+    image batch after every scene batch, "after" = image batches once no scenes are left.
     Returns the process exit code.
     """
     _release_stale_claims()
     retry_queue = None
     empty_pages = 0
     outage = StashOutage()
+    images = _normal_run_images(args)
+    scenes_done = False
+    try:
+        while not shutdown_event.is_set():
+            ffmpeg_utils.clean_tmp()
 
-    while not shutdown_event.is_set():
-        ffmpeg_utils.clean_tmp()
-
-        try:
-            if args.retry_errors:
-                # Take one snapshot of the error scenes and work through it; scenes that
-                # fail again are re-tagged but not retried again in this run.
-                if retry_queue is None:
-                    print("🔄 Fetching scenes with error tags for retry...")
-                    retry_queue = list(get_error_scenes() or [])
-                    if not retry_queue:
-                        print("✅ No error scenes to retry. Exiting.")
-                        break
-                scenes = retry_queue[:config.per_page]
-                if not scenes:
-                    print("✅ Finished retrying error scenes. Exiting.")
+            if not scenes_done:
+                scenes = None
+                try:
+                    if args.retry_errors:
+                        # Take one snapshot of the error scenes and work through it; scenes that
+                        # fail again are re-tagged but not retried again in this run.
+                        if retry_queue is None:
+                            print("🔄 Fetching scenes with error tags for retry...")
+                            retry_queue = list(get_error_scenes() or [])
+                            if not retry_queue:
+                                print("✅ No error scenes to retry. Exiting.")
+                                break
+                        scenes = retry_queue[:config.per_page]
+                        if not scenes:
+                            print("✅ Finished retrying error scenes. Exiting.")
+                            break
+                        # Clear error tags so they can be reprocessed. Only take the slice off
+                        # the queue once that worked (clearing a tag twice is harmless).
+                        clear_error_tags([s['id'] for s in scenes])
+                        del retry_queue[:config.per_page]
+                        total_database = len(scenes) + len(retry_queue)
+                    else:
+                        total_database = get_total_scene_count()
+                        if total_database == 0:
+                            scenes_done = True
+                            print("✅ No scenes to process." + (" Continuing with images." if images else " Exiting."))
+                        else:
+                            scenes = discover_scenes(total_database)
+                except ShutdownRequested:
                     break
-                # Clear error tags so they can be reprocessed. Only take the slice off
-                # the queue once that worked (clearing a tag twice is harmless).
-                clear_error_tags([s['id'] for s in scenes])
-                del retry_queue[:config.per_page]
-                total_database = len(scenes) + len(retry_queue)
-            else:
-                total_database = get_total_scene_count()
-                if total_database == 0:
-                    print("✅ No scenes to process. Exiting.")
+                except Exception as e:
+                    if outage.failed(e, "choosing the next batch"):
+                        continue
+                    return 1 if outage.failures >= StashOutage.MAX_FAILURES else 0
+                outage.succeeded()
+
+                if not scenes_done:
+                    if not scenes:
+                        # Another node emptied the page between the count and the fetch, or
+                        # every scene on it already failed in this run
+                        empty_pages += 1
+                        if empty_pages >= 5:
+                            scenes_done = True
+                            print("✅ No scenes to process right now." + (" Continuing with images." if images else " Exiting."))
+                        else:
+                            if shutdown_event.wait(timeout=2):
+                                break
+                            continue
+                    else:
+                        empty_pages = 0
+                        print(f"[{_now()}] 🎯 Selected page with {len(scenes)} scenes (out of {total_database} total)")
+                        run_batch(scenes, process_scene, "📦 Processing Batch", "scene", 600, vaapi_supported, vaapi_device)
+
+            if shutdown_event.is_set():
+                break
+            if images and not images.exhausted and (scenes_done or config.image_order == "alternate"):
+                result = _image_batch(images, outage)
+                if result == "stop":
+                    if outage.failures >= StashOutage.MAX_FAILURES:
+                        return 1
                     break
-                scenes = discover_scenes(total_database)
-        except ShutdownRequested:
-            break
-        except Exception as e:
-            if outage.failed(e, "choosing the next batch"):
-                continue
-            return 1 if outage.failures >= StashOutage.MAX_FAILURES else 0
-        outage.succeeded()
-
-        if not scenes:
-            # Another node emptied the page between the count and the fetch, or
-            # every scene on it already failed in this run
-            empty_pages += 1
-            if empty_pages >= 5:
-                print("✅ No scenes to process right now. Exiting.")
+                if result == "retry":
+                    continue
+            if scenes_done and (images is None or images.exhausted):
                 break
-            if shutdown_event.wait(timeout=2):
+            if shutdown_event.is_set():
                 break
-            continue
-        empty_pages = 0
-
-        print(f"[{_now()}] 🎯 Selected page with {len(scenes)} scenes (out of {total_database} total)")
-        run_batch(scenes, process_scene, "📦 Processing Batch", "scene", 600, vaapi_supported, vaapi_device)
-
-        if shutdown_event.is_set():
-            break
-        if config.once:
-            print("✅ Finished single batch. Exiting due to --once flag.")
-            break
-        if config.dry_run:
-            # Nothing was written, so the same scenes would be picked again forever
-            print("✅ Dry run: finished one simulated batch. Exiting.")
-            break
-        if sleep_between_batches():
-            break
+            if config.once:
+                print("✅ Finished single batch. Exiting due to --once flag.")
+                break
+            if config.dry_run:
+                # Nothing was written, so the same scenes would be picked again forever
+                print("✅ Dry run: finished one simulated batch. Exiting.")
+                break
+            if sleep_between_batches():
+                break
+    finally:
+        if images:
+            images.close()
     return _finish_run()
 
 
@@ -617,6 +743,10 @@ Standalone modes — generate missing media without reprocessing scenes:
   python %(prog)s --standalone-markers --marker-batch-size 100 --verbose
   python %(prog)s --standalone-sprites --standalone-previews --standalone-markers --verbose
 
+Images — phash and/or 640 px thumbnails (generate_image_phash / generate_image_thumbnails):
+  python %(prog)s --images --generate-image-phash --generate-image-thumbnails
+  python %(prog)s --image-order after          # normal run: images once no scenes are left
+
 Other useful options:
   python %(prog)s --filemask "JoonMali*" --once --verbose
   python %(prog)s --standalone-markers --dry-run --verbose
@@ -629,7 +759,7 @@ Other useful options:
         formatter_class=argparse.RawDescriptionHelpFormatter
     )
 
-    parser.add_argument("--version", action="version", version="%(prog)s 1.5.1")
+    parser.add_argument("--version", action="version", version="%(prog)s 1.6.0")
 
     # Basic options
     basic = parser.add_argument_group('Basic Options')
@@ -657,6 +787,15 @@ Other useful options:
     standalone.add_argument("--preview-batch-size", type=int, help="Batch size for standalone preview generation (default: 25)")
     standalone.add_argument("--standalone-markers", action="store_true", help="Generate markers only (batch process missing marker media)")
     standalone.add_argument("--marker-batch-size", type=int, help="Number of scenes to process per batch in standalone marker mode — all eligible markers for each scene are included (default: 50)")
+
+    # Images
+    image_opts = parser.add_argument_group('Images', 'Image phash and thumbnails (normal runs include them when enabled)')
+    image_opts.add_argument("--images", action="store_true", help="Process images only (no scenes): phash and/or thumbnails as enabled")
+    image_opts.add_argument("--generate-image-phash", action="store_true", help="Generate image phashes (overrides config.generate_image_phash)")
+    image_opts.add_argument("--generate-image-thumbnails", action="store_true", help="Generate 640 px image thumbnails (overrides config.generate_image_thumbnails)")
+    image_opts.add_argument("--image-order", choices=["alternate", "after"], help="Normal runs: an image batch after every scene batch (alternate), or images once no scenes are left (after)")
+    image_opts.add_argument("--image-batch-size", type=int, help="Galleries per image batch (default: 20)")
+    image_opts.add_argument("--image-workers", type=int, help="Image worker processes (default: CPU cores - 1, limited by memory)")
 
     # Marker options
     markers = parser.add_argument_group('Marker Generation Options')
@@ -805,6 +944,14 @@ def _run(args):
             return 1
 
     standalone = args.standalone_sprites or args.standalone_previews or args.standalone_markers
+    if args.images:
+        if standalone:
+            print("❌ --images cannot be combined with the --standalone-* modes; run them separately.")
+            return 1
+        if not _images_enabled():
+            print("❌ --images: no image work is enabled. Set generate_image_phash / generate_image_thumbnails "
+                  "in config.py or pass --generate-image-phash / --generate-image-thumbnails.")
+            return 1
 
     # Run health checks before processing (unless disabled), including the
     # output folders of the media this run writes
@@ -813,6 +960,8 @@ def _run(args):
             media = {name for name, on in (("sprite", args.standalone_sprites),
                                            ("preview", args.standalone_previews),
                                            ("marker", args.standalone_markers)) if on}
+        elif args.images:
+            media = {"image_thumbnail"} if config.generate_image_thumbnails else set()
         else:
             media = None    # what the generate_* settings enable
         passed, results = run_health_check(vaapi_device if vaapi_supported else None, media=media)
@@ -822,6 +971,8 @@ def _run(args):
 
     if standalone:
         return run_standalone(args, vaapi_supported, vaapi_device)
+    if args.images:
+        return run_images(args)
     return run_scenes(args, vaapi_supported, vaapi_device)
 
 

@@ -1,0 +1,337 @@
+# helpers/image_hash.py
+#
+# Image phash and image thumbnails, the way Stash makes them.
+#
+# This module runs inside the image worker processes: it never talks to Stash
+# and never reads config.py. Everything it needs comes in the job dict.
+#
+# Phash: Stash (pkg/hash/imagephash) decodes the whole image with Go and runs
+# goimagehash.PerceptionHash on it: nfnt/resize bilinear to 64x64, grayscale,
+# 2D DCT, median of the top-left 8x8 block. That is the same hash as for video
+# sprites, so the resize and DCT match helpers/phash_generator.py. What differs
+# is the decoded image type:
+#   - A colour JPEG decodes to *image.YCbCr. nfnt resizes the Y, Cb and Cr planes
+#     and goimagehash converts each 64x64 pixel with color.YCbCr.RGBA() (16-bit)
+#     before the grayscale step. Converting to RGB first and resizing after
+#     (as for sprites) gives the same hash for most images but is 2 bits off for
+#     a few large ones, so JPEGs follow Go's order here. Checked against Stash
+#     on 231 images (0.7-108 MP): 230 exact, 1 off by 2 bits.
+#   - Every other format goes through RGB, like the sprite hash. For PNG
+#     (RGBA/NRGBA/Gray) this is the same arithmetic; for paletted, 16-bit and
+#     alpha images Go's generic 16-bit path can differ by a bit or two.
+#   - Go ignores EXIF orientation, so the phash does too.
+#   - fast=True decodes JPEGs at 1/8 size first (libjpeg DCT scaling): about 25x
+#     faster on large images, but about 1 in 10 hashes differ from Stash by 2-4 bits.
+#
+# Thumbnails: Stash writes <thumbnails>/<md5[0:2]>/<md5[2:4]>/<md5>_640.jpg for
+# images larger than 640 px on either side, using vips (Q=70, metadata stripped,
+# EXIF rotation applied) or ffmpeg. GIFs and animated WebPs get none. Stash only
+# checks that the file exists, so this writes the same name and size with Pillow.
+
+import io
+import math
+import os
+import signal
+import threading
+import time
+import zipfile
+
+import numpy as np
+from PIL import Image, ImageOps
+from scipy.fft import dct
+
+# The library has 100+ MP images; Pillow refuses anything over ~89 MP by default.
+Image.MAX_IMAGE_PIXELS = None
+
+HASH_SIZE = 8
+THUMB_SIZE = 640                 # models.DefaultGthumbWidth
+THUMB_QUALITY = 70               # vips .jpg[Q=70,strip]
+FAST_DRAFT_SIZE = 128            # JPEG draft target for fast=True (1/8 scale for most images)
+
+
+class NotForThumbnail(Exception):
+    """The image gets no thumbnail (animated)."""
+
+
+# ─────────────────────────────────────────────
+# Thumbnail paths and rules
+# ─────────────────────────────────────────────
+def thumbnail_path(root, md5):
+    """Where Stash looks for the thumbnail of an image whose primary file has this md5."""
+    return os.path.join(root, md5[0:2], md5[2:4], f"{md5}_{THUMB_SIZE}.jpg")
+
+
+def wants_thumbnail(width, height, fmt):
+    """Stash makes thumbnails only for images larger than 640 px on either side, and never for GIFs."""
+    if (fmt or "").lower() == "gif":
+        return False
+    return max(width or 0, height or 0) > THUMB_SIZE
+
+
+# ─────────────────────────────────────────────
+# nfnt/resize bilinear (same arithmetic as phash_generator._nfnt_resize_bilinear)
+# ─────────────────────────────────────────────
+def _weights(src_len, dst_len):
+    scale = src_len / dst_len
+    flen = 2 * max(int(math.ceil(scale)), 1)
+    ff = min(1.0 / scale, 1.0)
+    ix = scale * (np.arange(dst_len) + 0.5) - 0.5
+    offsets = ix.astype(np.int64) - flen // 2 + 1            # int(ix) truncates toward zero, like Go
+    v = np.abs((ix - offsets)[:, None] - np.arange(flen)[None, :]) * ff
+    coeffs = (np.maximum(0.0, 1.0 - v) * 256.0).astype(np.int64)   # int16(kernel * 256)
+    return coeffs, offsets, flen
+
+
+def _resize_pass(arr, dst_len):
+    """One horizontal pass over (h, w, 3) uint8; returns (dst_len, h, 3), transposed like nfnt."""
+    h, w = arr.shape[:2]
+    coeffs, offsets, flen = _weights(w, dst_len)
+    idx = np.clip(offsets[:, None] + np.arange(flen)[None, :], 0, w - 1)
+    acc = np.zeros((h, dst_len, 3), np.int64)
+    # One tap at a time: memory stays at h x 64 x 3 even for 100 MP images
+    for i in range(flen):
+        acc += arr[:, idx[:, i], :].astype(np.int64) * coeffs[None, :, i, None]
+    out = np.clip(acc // coeffs.sum(axis=1)[None, :, None], 0, 255).astype(np.uint8)
+    return out.transpose(1, 0, 2)
+
+
+def resize64(arr):
+    """nfnt/resize Bilinear to 64x64 for a (h, w, 3) uint8 array (any 3 channels)."""
+    return _resize_pass(_resize_pass(arr, 64), 64)
+
+
+# ─────────────────────────────────────────────
+# Grayscale (goimagehash pixel2Gray) and the hash
+# ─────────────────────────────────────────────
+def gray_from_rgb8(arr):
+    """pixel2Gray for 8-bit RGB: Go's r/257 of r*0x101 is r again."""
+    a = arr.astype(np.float64)
+    return 0.299 * a[..., 0] + 0.587 * a[..., 1] + 0.114 * a[..., 2]
+
+
+def _go_clamp16(v):
+    """The clamp in Go's color.YCbCr.RGBA(): 24-bit fixed point to 16 bits."""
+    v = v & 0xFFFFFFFF
+    in_range = (v & 0xFF000000) == 0
+    negative = (v & 0x80000000) != 0
+    return np.where(in_range, v >> 8, np.where(negative, 0, 0xFFFF))
+
+
+def gray_from_ycbcr(arr):
+    """color.YCbCr{Y, Cb, Cr}.RGBA() followed by pixel2Gray, exactly as Go computes it."""
+    yy = arr[..., 0].astype(np.int64) * 0x10101
+    cb = arr[..., 1].astype(np.int64) - 128
+    cr = arr[..., 2].astype(np.int64) - 128
+    r = _go_clamp16(yy + 91881 * cr)
+    g = _go_clamp16(yy - 22554 * cb - 46802 * cr)
+    b = _go_clamp16(yy + 116130 * cb)
+    return 0.299 * (r // 257) + 0.587 * (g // 257) + 0.114 * (b // 256)
+
+
+def hash_from_gray(pixels):
+    """2D DCT-II of the 64x64 gray image, median of the top-left 8x8 → 16-char hex (MSB first)."""
+    coeffs = dct(dct(pixels, type=2, axis=1), type=2, axis=0)[:HASH_SIZE, :HASH_SIZE].flatten()
+    median = np.median(coeffs)
+    value = 0
+    for idx, c in enumerate(coeffs):
+        if c > median:
+            value |= 1 << (63 - idx)
+    return f"{value:016x}"
+
+
+def _is_ycbcr_jpeg(im):
+    """True when Go would decode this file to *image.YCbCr (3-component JPEG, not Adobe RGB)."""
+    if im.format != "JPEG" or im.mode not in ("RGB", "YCbCr"):
+        return False
+    return im.info.get("adobe_transform", 1) != 0
+
+
+def phash_image(data, fast=False):
+    """Stash-compatible phash of an encoded image (bytes). Returns 16-char hex."""
+    im = Image.open(io.BytesIO(data))
+    if _is_ycbcr_jpeg(im):
+        im.draft("YCbCr", (FAST_DRAFT_SIZE, FAST_DRAFT_SIZE) if fast else im.size)
+        arr = np.asarray(im)
+        if im.mode != "YCbCr" or arr.ndim != 3:
+            raise ValueError(f"unexpected JPEG decode mode {im.mode}")
+        return hash_from_gray(gray_from_ycbcr(resize64(arr)))
+    if fast and im.format == "JPEG":
+        im.draft(im.mode, (FAST_DRAFT_SIZE, FAST_DRAFT_SIZE))
+    # Animated GIF/WebP: Go's image.Decode returns the first frame
+    rgb = im.convert("RGB")
+    return hash_from_gray(gray_from_rgb8(resize64(np.asarray(rgb))))
+
+
+def thumbnail_jpeg(data):
+    """640 px thumbnail of an encoded image (bytes), as JPEG bytes. Raises NotForThumbnail for animations."""
+    im = Image.open(io.BytesIO(data))
+    if getattr(im, "is_animated", False):
+        raise NotForThumbnail("animated image")
+    if im.format == "JPEG":
+        im.draft("RGB", (THUMB_SIZE, THUMB_SIZE))    # decode at the smallest scale still >= 640
+    im = ImageOps.exif_transpose(im)
+    if im.mode != "RGB":
+        im = im.convert("RGB")
+    im.thumbnail((THUMB_SIZE, THUMB_SIZE), Image.LANCZOS, reducing_gap=3.0)
+    out = io.BytesIO()
+    im.save(out, "JPEG", quality=THUMB_QUALITY)       # no exif/icc passed on: metadata stripped
+    return out.getvalue()
+
+
+def write_atomic(path, data):
+    """Write a file so readers (Stash) never see a partial one."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+# ─────────────────────────────────────────────
+# Reading images, also from zip galleries
+# ─────────────────────────────────────────────
+class ZipMemberMissing(LookupError):
+    """The zip has no member with the name Stash recorded."""
+
+
+def _member_index(zf):
+    """Name → ZipInfo, also under the other spellings a member name can have in Stash."""
+    index = {}
+    for info in zf.infolist():
+        names = {info.filename, info.filename.replace("\\", "/")}
+        if not info.flag_bits & 0x800:
+            # No UTF-8 flag: Python decoded the name as cp437. Many old zips hold
+            # UTF-8 (or Latin-1) bytes anyway, which is how Stash shows them.
+            raw = info.filename.encode("cp437", errors="replace")
+            for encoding in ("utf-8", "latin-1"):
+                try:
+                    names.add(raw.decode(encoding))
+                except UnicodeDecodeError:
+                    pass
+            names.add(raw.decode("utf-8", errors="replace"))
+        for name in names:
+            index.setdefault(name, info)
+    return index
+
+
+class ZipCache:
+    """A few open zips per worker process, so one gallery's zip is opened once."""
+
+    def __init__(self, size=4):
+        self.size = size
+        self._open = {}       # path -> (ZipFile, index); insertion order = age
+
+    def read(self, zip_path, member):
+        entry = self._open.pop(zip_path, None)
+        if entry is None:
+            zf = zipfile.ZipFile(zip_path)
+            entry = (zf, _member_index(zf))
+            while len(self._open) >= self.size:
+                old_path = next(iter(self._open))
+                self._open.pop(old_path)[0].close()
+        self._open[zip_path] = entry
+        zf, index = entry
+        info = index.get(member) or index.get(member.replace("\\", "/"))
+        if info is None:
+            raise ZipMemberMissing(f"no member {member!r} in {zip_path}")
+        return zf.read(info)
+
+    def close(self):
+        for zf, _ in self._open.values():
+            zf.close()
+        self._open.clear()
+
+
+_zip_cache = ZipCache()
+
+
+def read_source(zip_path, member, file_path):
+    """Bytes of one image: a zip member (zip_path, member) or a plain file (file_path)."""
+    if zip_path:
+        return _zip_cache.read(zip_path, member)
+    with open(file_path, "rb") as f:
+        return f.read()
+
+
+# ─────────────────────────────────────────────
+# Worker process entry points
+# ─────────────────────────────────────────────
+PARENT_CHECK_SECONDS = 2
+
+
+def _exit_with_parent(parent_pid):
+    """
+    A pool worker whose main process is gone (killed, or a forced second Ctrl+C,
+    which skips cleanup) would otherwise wait for work forever. On POSIX the
+    worker is re-parented when its parent dies, so the parent id changes.
+    """
+    while True:
+        if os.getppid() != parent_pid:
+            os._exit(0)
+        time.sleep(PARENT_CHECK_SECONDS)
+
+
+def worker_init(parent_pid=None):
+    """
+    Pool initializer; pass initargs=(os.getpid(),) from the main process.
+    Ctrl+C is handled by the main process, which stops the pool; workers ignore it.
+    Workers also exit on their own when the main process dies (POSIX). The main
+    process's pid is passed in, because a worker that is still starting when the
+    main process dies would otherwise take its new parent (init) for the real one.
+    """
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    if os.name == "posix":
+        parent = parent_pid or os.getppid()
+        threading.Thread(target=_exit_with_parent, args=(parent,), name="parent-watch", daemon=True).start()
+
+
+def process_image(job):
+    """
+    Do one image's work. `job` keys: image_id, file_id, zip_path, member, file_path,
+    phash (bool), thumb_path (str or None), fast (bool), dry_run (bool: make the
+    thumbnail but do not write it).
+    Returns a dict: image_id, file_id, phash, phash_error, thumb ('written' / 'exists' /
+    'skipped' / 'dry-run' / None), thumb_error, seconds. Never raises.
+    """
+    start = time.monotonic()
+    result = {"image_id": job["image_id"], "file_id": job["file_id"], "phash": None,
+              "phash_error": None, "thumb": None, "thumb_error": None}
+    try:
+        data = read_source(job.get("zip_path"), job.get("member"), job.get("file_path"))
+    except Exception as e:
+        message = f"could not read image: {type(e).__name__}: {e}"
+        if job.get("phash"):
+            result["phash_error"] = message
+        if job.get("thumb_path"):
+            result["thumb_error"] = message
+        result["seconds"] = time.monotonic() - start
+        return result
+
+    if job.get("phash"):
+        try:
+            result["phash"] = phash_image(data, fast=job.get("fast", False))
+        except Exception as e:
+            result["phash_error"] = f"{type(e).__name__}: {e}"
+
+    path = job.get("thumb_path")
+    if path:
+        try:
+            if os.path.exists(path):
+                result["thumb"] = "exists"      # another node made it meanwhile
+            elif job.get("dry_run"):
+                thumbnail_jpeg(data)
+                result["thumb"] = "dry-run"
+            else:
+                write_atomic(path, thumbnail_jpeg(data))
+                result["thumb"] = "written"
+        except NotForThumbnail:
+            result["thumb"] = "skipped"
+        except Exception as e:
+            result["thumb_error"] = f"{type(e).__name__}: {e}"
+
+    result["seconds"] = time.monotonic() - start
+    return result

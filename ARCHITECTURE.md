@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes how phashvaapi works (as of 1.5.1), for developers who want to understand or change the code. For installation and day-to-day use see README.md; for release history see CHANGELOG.md.
+This document describes how phashvaapi works (as of 1.6.0), for developers who want to understand or change the code. For installation and day-to-day use see README.md; for release history see CHANGELOG.md.
 
 ## Contents
 
@@ -8,6 +8,7 @@ This document describes how phashvaapi works (as of 1.5.1), for developers who w
 - [Startup sequence](#startup-sequence)
 - [Integrated scene pipeline](#integrated-scene-pipeline)
 - [Standalone modes](#standalone-modes)
+- [Image phash and thumbnails](#image-phash-and-thumbnails)
 - [The batch runner](#the-batch-runner)
 - [Concurrency and resource limits](#concurrency-and-resource-limits)
 - [Hardware acceleration](#hardware-acceleration)
@@ -94,10 +95,15 @@ loop until shutdown:
     on a Stash error: StashOutage backoff (10s doubling to 300s), give up after 10 in a row (exit 1)
     empty page: wait 2s and retry; exit after 5 empty pages in a row
     run_batch(scenes, process_scene, ..., warn_after=600)
+    image batch (when image work is on): after every scene batch ("alternate"),
+                                         or only once no scenes are left ("after")
+    end when no scenes are left and the image pass is finished (or images are off)
     stop on --once, on a dry run (nothing was written, so the same scenes would be picked again) or on shutdown
     sleep batch_sleep seconds (interruptible)
-print run total, return exit code
+print run totals (scenes, images), return exit code
 ```
+
+With image work on, "no scenes left" no longer ends the run: it sets `scenes_done` and the loop carries on with image batches until the image pass is finished. `--retry-errors` and `--filemask` runs do no image work.
 
 ### Discovery (`helpers/scene_discovery.py`)
 
@@ -190,6 +196,16 @@ print run total, return exit code
 3. `claim_for_work(scene_id)`: return `skipped` if another node holds the scene. Claims are reference-counted per process: the first worker for a scene adds `hashing_tag`, later workers (other markers of the same scene) only increment the count. The lock also covers the Stash calls, so workers of one process never race each other.
 4. Generate. Sprite/preview failures are logged and tagged `media_error_tag()`; marker failures are logged to the console and error log only.
 5. `finally: release_work(scene_id)`; the last worker for the scene removes the tag. Release errors are only printed.
+
+## Image phash and thumbnails
+
+Enabled by `generate_image_phash` and/or `generate_image_thumbnails`; run by `--images` (`run_images`) or by normal runs (`run_scenes`, `image_order`). Three modules:
+
+- **`helpers/image_discovery.py`** finds work. Stash cannot filter images by a missing phash (its image `phash_distance` filter is an inner join, so `IS_NULL` matches nothing), so `iter_work_units()` reads the library in pages of 1,000 images in id order (keyset paging: `id > cursor`, then `id BETWEEN 1 AND start-1` after wrapping), from a random start id, once per run. `image_jobs()` decides per image file: a phash when it has none and the image lacks `hashing_error_tag`; a thumbnail when the image is larger than 640 px, not a GIF, its primary file's md5 has no thumbnail on disk yet and the image lacks `media_error_tag()`. `image_paths` and `excluded_paths` are applied server-side (path regex) and checked again here. A work unit is `("gallery", id)` — yielded once per run, its jobs fetched again by `gallery_jobs()` after the claim — or `("loose", folder_or_zip, jobs)` for images in no gallery.
+- **`helpers/image_processor.py`** runs batches (`ImageWork.run_batch`). For `image_batch_size` units: claim each gallery (`claim_gallery`: skip if another node holds it), fetch its jobs, then feed every job of the batch to a `ProcessPoolExecutor` (spawn context; the main process has threads). A job counts as `1 + pixels // 40 MP` of the pool's `worker_count()` slots, so very large images run with fewer neighbours. When the last job of a unit returns: `set_phashes()` stores its phashes (aliased `fileSetFingerprints` calls, 100 per request), `tag_images_error()` tags failures (phash → `hashing_error_tag`, thumbnail → `media_error_tag()`, logged to the error log) and the gallery is released. On shutdown, completed results are still stored and every claim is released. A worker that dies (`BrokenProcessPool`) loses its in-flight jobs without error tags; new workers are started.
+- **`helpers/image_hash.py`** runs in the workers and does not import `config` or talk to Stash. `read_source()` reads a zip member (a per-process cache of open zips; member names are matched also in the spellings a zip without the UTF-8 flag can have) or a plain file. `phash_image()` follows Go: a 3-component JPEG decodes to `*image.YCbCr`, so the Y/Cb/Cr planes are resized with nfnt bilinear (`resize64`, the same integer arithmetic as the sprite hash, one filter tap at a time so a 100 MP image needs no large temporaries) and each 64×64 pixel is converted with Go's `color.YCbCr.RGBA()` before `pixel2Gray` (`gray_from_ycbcr`). Other formats go through RGB like the sprite hash. EXIF orientation is ignored, as in Go. `image_fast_decode` uses a libjpeg 1/8 draft decode first. `thumbnail_jpeg()` makes the 640 px JPEG (draft decode, EXIF rotation applied, quality 70, no metadata) and `write_atomic()` writes it to `<image_thumbnail_path>/<md5[0:2]>/<md5[2:4]>/<md5>_640.jpg`; in a dry run it is made but not written.
+
+Checked against Stash's own image phashes on 231 images (0.7–108 MP): 230 identical, 1 off by 2 bits; RGB-first resizing (the sprite order) gave 221 identical. `tools/image_phash_compare.py` repeats that check on any library.
 
 ## The batch runner
 
@@ -345,10 +361,10 @@ All tag ids are configuration (`config.py`), validated at startup by `check_tags
 
 | Setting | Meaning | Set by | Removed by |
 |---|---|---|---|
-| `hashing_tag` | scene is being processed (the claim) | `claim_scene`, `claim_for_work` | `release_scene`/`release_work`, `tag_scene_error`, stale-claim recovery, `--clear-hashing-tags` |
-| `hashing_error_tag` | bad oshash, file not found, phash failed | `tag_scene_error` | `--retry-errors`, `--clear-error-tags` |
+| `hashing_tag` | scene or gallery is being processed (the claim) | `claim_scene`, `claim_for_work`, `claim_gallery` | `release_scene`/`release_work`/`release_gallery`, `tag_scene_error`, stale-claim recovery, `--clear-hashing-tags` |
+| `hashing_error_tag` | bad oshash, file not found, phash failed (scene); image phash failed (image) | `tag_scene_error`, `tag_images_error` | `--retry-errors` (scenes), `--clear-error-tags` |
 | `cover_error_tag` | cover extraction failed | `tag_scene_error` | same |
-| `media_error_tag` | sprite or preview failed; `None` = use `hashing_error_tag` | `tag_scene_error` | same |
+| `media_error_tag` | sprite or preview failed; image thumbnail failed; `None` = use `hashing_error_tag` | `tag_scene_error`, `tag_images_error` | same |
 
 Integrated discovery excludes `hashing_tag`, `hashing_error_tag` and `cover_error_tag`; standalone sprite/preview scans skip `hashing_error_tag` and `media_error_tag()`.
 
@@ -371,7 +387,9 @@ A node that crashes, loses power or is force-quit leaves `hashing_tag` on its sc
 
 So that a long job is not mistaken for an abandoned one, a node refreshes its own claims while it works. `claim_scene()` records each claim in `_held_claims`, and `release_scene()` and `tag_scene_error()` remove it. A daemon heartbeat thread checks every minute and re-applies every claim older than `stale_claim_hours / 4` (90 minutes by default) with one bulk REMOVE and one bulk ADD of `hashing_tag`. Both are real changes, so Stash bumps `updated_at`. The lock is held across those two requests, so a claim released in the meantime is never re-added. A failed refresh is retried on the next tick. There is no heartbeat in a dry run or when `stale_claim_hours` is 0.
 
-`--status` shows the number of claims and the oldest one; `--clear-hashing-tags` releases all of them immediately.
+Galleries claimed for image work are handled the same way: `claim_gallery()` holds the claim under the key `g:<id>`, the heartbeat refreshes it with `bulkGalleryUpdate` (gallery updates always bump `updated_at`), and `release_stale_gallery_claims()` runs at the start of the first image batch of a run.
+
+`--status` shows the number of claims and the oldest one (galleries too when image work is on); `--clear-hashing-tags` releases all of them immediately.
 
 ## Error handling and logging
 
@@ -414,7 +432,7 @@ So that a long job is not mistaken for an abandoned one, a node refreshes its ow
 
 **Timeouts.** Every child process has one: phash binary 300 s, cover grab 120 s per seek, sprite frame 120 s, batched GPU grab 180 s, preview clip and concatenation 300 s, marker MP4 300 s / WebP 180 s / JPG 60 s, internal phash frame 60 s, ffprobe 60 s, vainfo 5 s, health-check encodes 30 s.
 
-**Run total and exit codes.** `statistics.batch_stats` keeps per-batch and whole-run counts. At the end the run prints `📈 Run total: N succeeded, M failed in B batch(es), <duration>`.
+**Run total and exit codes.** `statistics.batch_stats` (scenes) and `statistics.image_stats` (image files) keep per-batch and whole-run counts. At the end the run prints `📈 Run total: N succeeded, M failed in B batch(es), <duration>` and, when images were done, an `📈 Image run total` line. The exit code is 1 when items were attempted and none of either kind succeeded (`combined_exit_code`).
 
 | Code | When |
 |---|---|
@@ -432,8 +450,11 @@ So that a long job is not mistaken for an abandoned one, a node refreshes its ow
 
 | Module | Responsibility |
 |---|---|
-| `phash_videohasher_main.py` | CLI (`apply_cli_args`), signal handling, `_run` (config check, GPU resolution, utility commands, health check, dispatch), `run_scenes`, `run_standalone`, standalone workers, `run_batch`, `StashOutage`, `show_status` |
-| `helpers/config_defaults.py` | `DEFAULTS` for optional settings, `REQUIRED` settings, `marker_path` default; applied on import |
+| `phash_videohasher_main.py` | CLI (`apply_cli_args`), signal handling, `_run` (config check, GPU resolution, utility commands, health check, dispatch), `run_scenes`, `run_images`, `run_standalone`, standalone workers, `run_batch`, `StashOutage`, `show_status` |
+| `helpers/config_defaults.py` | `DEFAULTS` for optional settings, `REQUIRED` settings, `marker_path` and `image_thumbnail_path` defaults; applied on import |
+| `helpers/image_discovery.py` | keyset scan of the image library; `image_jobs`, `gallery_jobs`, `iter_work_units` |
+| `helpers/image_processor.py` | `ImageWork`: image batches, gallery claims, the worker pool, storing results; `worker_count` |
+| `helpers/image_hash.py` | worker side: Stash-compatible image phash, thumbnails, reading zip members |
 | `helpers/scene_discovery.py` | `discover_scenes()`: random page of scenes needing a phash |
 | `helpers/scene_processor.py` | `process_scene()`: phash, cover, sprite, preview, markers for one scene; `phash_from_binary_output()` |
 | `helpers/stash_utils.py` | lazy resilient Stash client; scene filters; claims (`claim_scene`, `is_scene_claimed`, `claim_for_work`/`release_work`, `release_stale_claims`, `stale_claims`); error tags (`tag_scene_error`, `media_error_tag`, `error_tags`, `check_tags`); run-scoped skip sets; error log; maintenance queries (`get_error_scenes`, `clear_error_tags`, `get_hashing_scenes`, `clear_hashing_tags`); `iter_scenes_with_files` |
@@ -447,8 +468,9 @@ So that a long job is not mistaken for an abandoned one, a node refreshes its ow
 | `helpers/paths.py` | `translate_path`, `is_excluded` |
 | `helpers/vaapi_utils.py` | `vaapi_available()`: find a VAAPI device that can encode H.264 |
 | `helpers/health_check.py` | startup checks, VAAPI/NVENC test encodes |
-| `helpers/statistics.py` | `batch_stats`: batch summary, run total, run exit code |
+| `helpers/statistics.py` | `batch_stats`, `image_stats`: batch summary, run totals, `combined_exit_code` |
 | `tools/phash_compare.py` | read-only comparison of phash methods (`select`, `run`, `report`, `export`): binary vs. internal with CPU, VAAPI and CUDA decode and CPU/GPU scaling |
+| `tools/image_phash_compare.py` | read-only check of the image phash (and thumbnail size) against what Stash generated |
 
 ## Testing
 
@@ -473,3 +495,4 @@ Every module imports `config`, so a `config.py` must be importable: each test fi
 | `test_enhancements.py` | stale claims, `--clear-hashing-tags` confirmation, `--status`, run totals and exit code, batched VAAPI sprite frames, fast seek |
 | `test_statistics.py` | batch and run statistics |
 | `test_followups.py` | multi-stream files vs. the GPU failure limit, utility commands with Stash down, health check of standalone outputs, claim heartbeat |
+| `test_image_phash.py` | image hash arithmetic (resize, Go's YCbCr conversion), thumbnails, zip member names, discovery, gallery claims and batched writes, the image batch runner (threads and real worker processes), `image_order` in normal runs |

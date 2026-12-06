@@ -392,19 +392,28 @@ def _drop_claim(scene_id):
         _held_claims.pop(str(scene_id), None)
 
 def refresh_held_claims(now=None):
-    """Re-apply this process's claims that are due. Returns the refreshed scene ids."""
+    """
+    Re-apply this process's claims that are due. Returns the refreshed keys:
+    scene ids, and gallery ids prefixed with GALLERY_KEY.
+    """
     interval = _claim_refresh_seconds()
     if interval is None or config.dry_run:
         return []
     now = time.monotonic() if now is None else now
     with _held_claims_lock:
-        due = [sid for sid, since in _held_claims.items() if now - since >= interval]
+        due = [key for key, since in _held_claims.items() if now - since >= interval]
         if not due:
             return []
-        stash.update_scenes({"ids": due, "tag_ids": {"ids": config.hashing_tag, "mode": "REMOVE"}})
-        stash.update_scenes({"ids": due, "tag_ids": {"ids": config.hashing_tag, "mode": "ADD"}})
-        for sid in due:
-            _held_claims[sid] = now
+        scenes = [key for key in due if not key.startswith(GALLERY_KEY)]
+        galleries = [key[len(GALLERY_KEY):] for key in due if key.startswith(GALLERY_KEY)]
+        if scenes:
+            stash.update_scenes({"ids": scenes, "tag_ids": {"ids": config.hashing_tag, "mode": "REMOVE"}})
+            stash.update_scenes({"ids": scenes, "tag_ids": {"ids": config.hashing_tag, "mode": "ADD"}})
+        if galleries:
+            bulk_tag("gallery", galleries, config.hashing_tag, "REMOVE")
+            bulk_tag("gallery", galleries, config.hashing_tag, "ADD")
+        for key in due:
+            _held_claims[key] = now
     return due
 
 def _heartbeat_loop():
@@ -413,7 +422,7 @@ def _heartbeat_loop():
         try:
             refreshed = refresh_held_claims()
             if refreshed and config.verbose:
-                print(f"🔒 Refreshed in-process claim on {len(refreshed)} long-running scene(s)")
+                print(f"🔒 Refreshed in-process claim on {len(refreshed)} long-running scene(s)/galleries")
         except Exception as e:
             print(f"⚠️ Could not refresh in-process claims (will retry): {e}")
 
@@ -519,6 +528,21 @@ def _parse_stash_time(value):
     except (TypeError, ValueError):
         return None
 
+def _older_than(items, max_age_hours, now=None):
+    """[(id, age_hours)] for the items (dicts with id, updated_at) last updated at least max_age_hours ago."""
+    now = now or datetime.now().astimezone()
+    stale = []
+    for item in items or []:
+        updated = _parse_stash_time(item.get("updated_at"))
+        if updated is None:
+            continue
+        if updated.tzinfo is None:
+            updated = updated.astimezone()
+        age = (now - updated).total_seconds() / 3600
+        if age >= max_age_hours:
+            stale.append((item["id"], age))
+    return stale
+
 def stale_claims(max_age_hours, now=None):
     """
     Scenes whose in-process claim is older than max_age_hours: left behind by a
@@ -527,18 +551,7 @@ def stale_claims(max_age_hours, now=None):
     the cover, only make a claim look newer, which errs on the safe side).
     Returns [(scene_id, age_hours), ...].
     """
-    now = now or datetime.now().astimezone()
-    stale = []
-    for scene in get_hashing_scenes() or []:
-        updated = _parse_stash_time(scene.get("updated_at"))
-        if updated is None:
-            continue
-        if updated.tzinfo is None:
-            updated = updated.astimezone()
-        age = (now - updated).total_seconds() / 3600
-        if age >= max_age_hours:
-            stale.append((scene["id"], age))
-    return stale
+    return _older_than(get_hashing_scenes(), max_age_hours, now)
 
 def release_stale_claims():
     """
@@ -556,6 +569,143 @@ def release_stale_claims():
               f"(oldest {oldest:.1f}h)")
         clear_hashing_tags([scene_id for scene_id, _ in stale])
     return stale
+
+# ─────────────────────────────────────────────
+# Images and galleries
+# ─────────────────────────────────────────────
+# Image work is claimed per gallery: the hashing tag goes on the gallery (one
+# write for all its images) and the heartbeat and stale-claim recovery above
+# cover it like a scene. Tagging a gallery always bumps its updated_at (Stash's
+# NewGalleryPartial sets it). Error tags go on the image that failed.
+GALLERY_KEY = "g:"       # _held_claims key prefix for galleries
+PHASH_WRITE_CHUNK = 100  # fileSetFingerprints calls per GraphQL request
+
+_BULK_UPDATE = {"image": ("bulkImageUpdate", "BulkImageUpdateInput"),
+                "gallery": ("bulkGalleryUpdate", "BulkGalleryUpdateInput")}
+
+def bulk_tag(kind, ids, tag, mode):
+    """Add (mode ADD) or remove (REMOVE) one tag on many images or galleries in one request."""
+    mutation, input_type = _BULK_UPDATE[kind]
+    stash.call_GQL(f"mutation($input: {input_type}!) {{ {mutation}(input: $input) {{ id }} }}",
+                   {"input": {"ids": [str(i) for i in ids], "tag_ids": {"ids": [str(tag)], "mode": mode}}})
+
+def is_gallery_claimed(gallery_id):
+    """True when another node has tagged this gallery as in-process."""
+    found = stash.call_GQL("query($id: ID!) { findGallery(id: $id) { id tags { id } } }", {"id": str(gallery_id)})
+    gallery = (found or {}).get("findGallery")
+    return bool(gallery) and any(str(t.get("id")) == str(config.hashing_tag) for t in gallery.get("tags") or [])
+
+def claim_gallery(gallery_id):
+    """Claim a gallery for image work. Returns False when another node holds it."""
+    if is_gallery_claimed(gallery_id):
+        return False
+    if config.dry_run:
+        print(f"[DRY RUN] Would claim gallery {gallery_id}")
+        return True
+    bulk_tag("gallery", [gallery_id], config.hashing_tag, "ADD")
+    _hold_claim(GALLERY_KEY + str(gallery_id))
+    return True
+
+def release_gallery(gallery_id):
+    """Undo claim_gallery. Never raises: a failed release must not hide the work's result."""
+    _drop_claim(GALLERY_KEY + str(gallery_id))
+    if config.dry_run:
+        print(f"[DRY RUN] Would release gallery {gallery_id}")
+        return
+    try:
+        bulk_tag("gallery", [gallery_id], config.hashing_tag, "REMOVE")
+    except Exception as e:
+        print(f"⚠️ Could not release gallery {gallery_id}: {e} (stale claims are recovered automatically)")
+
+def set_phashes(pairs):
+    """Store phashes [(file_id, hex), ...], PHASH_WRITE_CHUNK files per request."""
+    if not pairs:
+        return
+    if config.dry_run:
+        print(f"[DRY RUN] Would set {len(pairs)} image phash(es)")
+        return
+    for start in range(0, len(pairs), PHASH_WRITE_CHUNK):
+        part = pairs[start:start + PHASH_WRITE_CHUNK]
+        params = ", ".join(f"$i{n}: FileSetFingerprintsInput!" for n in range(len(part)))
+        calls = " ".join(f"f{n}: fileSetFingerprints(input: $i{n})" for n in range(len(part)))
+        variables = {f"i{n}": {"id": str(file_id), "fingerprints": [{"type": "phash", "value": value}]}
+                     for n, (file_id, value) in enumerate(part)}
+        stash.call_GQL(f"mutation({params}) {{ {calls} }}", variables)
+
+def tag_images_error(failures):
+    """
+    Tag failed images: failures = [(image_id, error_tag, message), ...]. One request
+    per tag; each failure goes to the error log. A tagging error is reported, not raised.
+    """
+    if not failures:
+        return
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    for image_id, _, message in failures:
+        _append_error_log(f"[{timestamp}] Image {image_id}: {message}")
+    by_tag = {}
+    for image_id, tag, _ in failures:
+        by_tag.setdefault(tag, []).append(image_id)
+    for tag, ids in by_tag.items():
+        if config.dry_run:
+            print(f"[DRY RUN] Would tag {len(ids)} image(s) with error tag {tag}")
+            continue
+        try:
+            bulk_tag("image", ids, tag, "ADD")
+        except Exception as e:
+            print(f"⚠️ Could not tag {len(ids)} image(s) with error tag {tag}: {e}")
+
+def get_hashing_galleries():
+    """Galleries currently tagged with the in-process hashing tag, with their last update time."""
+    found = stash.call_GQL(
+        "query($f: GalleryFilterType) { findGalleries(gallery_filter: $f, filter: {per_page: -1}) "
+        "{ galleries { id updated_at } } }",
+        {"f": {"tags": {"value": [str(config.hashing_tag)], "modifier": "INCLUDES"}}})
+    return ((found or {}).get("findGalleries") or {}).get("galleries") or []
+
+def stale_gallery_claims(max_age_hours, now=None):
+    """Galleries whose in-process claim is older than max_age_hours: [(gallery_id, age_hours), ...]."""
+    return _older_than(get_hashing_galleries(), max_age_hours, now)
+
+def clear_gallery_hashing_tags(gallery_ids):
+    if config.dry_run:
+        print(f"[DRY RUN] Would clear hashing tag from {len(gallery_ids)} galleries")
+        return
+    if gallery_ids:
+        bulk_tag("gallery", list(gallery_ids), config.hashing_tag, "REMOVE")
+
+def release_stale_gallery_claims():
+    """Release gallery claims older than config.stale_claim_hours (0/None disables)."""
+    hours = getattr(config, "stale_claim_hours", 0)
+    if not hours or hours <= 0:
+        return []
+    stale = stale_gallery_claims(hours)
+    if stale:
+        print(f"🧹 Releasing {len(stale)} stale in-process gallery claim(s) older than {hours}h "
+              f"(oldest {max(age for _, age in stale):.1f}h)")
+        clear_gallery_hashing_tags([gallery_id for gallery_id, _ in stale])
+    return stale
+
+def count_images_with_tag(tag_id):
+    found = stash.call_GQL(
+        "query($f: ImageFilterType) { findImages(image_filter: $f, filter: {per_page: 0}) { count } }",
+        {"f": {"tags": {"value": [str(tag_id)], "modifier": "INCLUDES"}}})
+    return ((found or {}).get("findImages") or {}).get("count", 0)
+
+def get_error_images():
+    """Ids of images with an error tag this tool sets."""
+    found = stash.call_GQL(
+        "query($f: ImageFilterType) { findImages(image_filter: $f, filter: {per_page: -1}) { images { id } } }",
+        {"f": {"tags": {"value": [str(t) for t in error_tags()], "modifier": "INCLUDES"}}})
+    return [i["id"] for i in ((found or {}).get("findImages") or {}).get("images") or []]
+
+def clear_image_error_tags(image_ids):
+    if config.dry_run:
+        print(f"[DRY RUN] Would clear error tags from {len(image_ids)} images")
+        return
+    for start in range(0, len(image_ids), 1000):
+        for tag in error_tags():
+            bulk_tag("image", image_ids[start:start + 1000], tag, "REMOVE")
+
 
 def get_scene_markers_with_files(scene_id):
     """

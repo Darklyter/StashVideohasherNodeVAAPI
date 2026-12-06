@@ -246,7 +246,7 @@ def test_defaults_cover_every_setting_the_code_reads():
     for path in ['phash_videohasher_main.py'] + glob.glob('helpers/*.py'):
         used |= set(re.findall(r'\bconfig\.([a-z_][a-z_0-9]*)', open(path, encoding='utf-8').read()))
     used -= {'py'}
-    known = set(config_defaults.DEFAULTS) | set(config_defaults.REQUIRED) | {"marker_path"}
+    known = set(config_defaults.DEFAULTS) | set(config_defaults.REQUIRED) | {"marker_path", "image_thumbnail_path"}
     assert used <= known, sorted(used - known)
 
 

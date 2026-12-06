@@ -11,6 +11,7 @@ Each node picks scenes that still need work, generates the media on its own CPU 
 | 🎞️ **Sprite + VTT** | 9×9 thumbnail grid for timeline scrubbing |
 | ▶️ **Preview** | Short highlight reel (15 × 1 s clips by default) |
 | 📍 **Marker media** | MP4 clip, animated WebP and JPG for every scene marker |
+| 🗂️ **Image phash + thumbnails** | For images and galleries (zips too): the same phash and 640 px thumbnail Stash's image tasks make |
 
 GPU acceleration covers Intel/AMD (VAAPI) and NVIDIA (NVENC and CUDA). One failed scene never stops a batch, and a node that loses Stash for a while waits and carries on.
 
@@ -23,6 +24,7 @@ GPU acceleration covers Intel/AMD (VAAPI) and NVIDIA (NVENC and CUDA). One faile
 - [Phash backends](#phash-backends)
 - [GPU acceleration](#gpu-acceleration)
 - [Running it](#running-it)
+- [Images](#images)
 - [Running on several machines](#running-on-several-machines)
 - [When things fail](#when-things-fail)
 - [Configuration reference](#configuration-reference)
@@ -230,6 +232,45 @@ Press **Ctrl+C** once, or send SIGTERM (for example `systemctl stop`). Running f
 
 ---
 
+## Images
+
+Nodes can also do Stash's two image tasks (Tasks → Generate → **Image phashes** and **Image thumbnails**) for your images and galleries. Both are off by default; turn them on in `config.py`:
+
+```python
+generate_image_phash      = True    # phash for images that have none
+generate_image_thumbnails = True    # 640 px thumbnails for images larger than 640 px
+```
+
+```bash
+python phash_videohasher_main.py                          # normal run: scenes and images (see image_order)
+python phash_videohasher_main.py --images                 # images only
+python phash_videohasher_main.py --images --once --image-batch-size 5 --verbose   # a small test
+```
+
+**Normal runs** mix images with scenes according to `image_order` (or `--image-order`):
+
+| `image_order` | What a normal run does |
+|---|---|
+| `"alternate"` (default) | One image batch after every scene batch, so new videos never wait behind a big image backlog |
+| `"after"` | Image batches only once no scene needs work |
+
+With `--once`, a run does one scene batch, plus one image batch in `alternate` mode. `--retry-errors` and `--filemask` runs are scenes only.
+
+**How it works.**
+
+- **Finding work.** Stash can't filter images by "has no phash", so each node reads the library page by page in id order, starting at a random place. A page of 1,000 images takes about 0.2 s, so a full pass over a big library takes a few hours of queries.
+- **Galleries are the unit of work.** The node tags the gallery "In Process" (one write for all its images), reads its images straight out of the zip (or the folder) over the network, and stores the results in a few batched requests. Images that are in no gallery are done in small groups without a claim.
+- **Workers.** Hashing runs in worker processes: CPU cores − 1 by default, at most one per 1.5 GB of available memory (`image_workers` to set it). Images over 40 MP count as two or more workers while they run, so a gallery of 100 MP photos can't run the machine out of memory.
+- **Same results as Stash.** The phash follows Stash's decoder step for step. Checked against 231 images Stash hashed itself (0.7–108 MP): 230 identical, 1 off by 2 bits. Thumbnails go where Stash looks for them, `<generated>/thumbnails/<md5[0:2]>/<md5[2:4]>/<md5>_640.jpg`, at JPEG quality 70 with metadata stripped, like Stash's own. GIFs and animated WebPs get no thumbnail, as in Stash.
+- **Failures.** An image whose phash fails gets `hashing_error_tag`, and one whose thumbnail fails gets `media_error_tag`. Each goes on the image, not the gallery, so one bad file doesn't flag a whole set.
+
+`image_fast_decode = True` hashes JPEGs from a 1/8-size decode: about 25 times faster on large photos, but about 1 in 10 hashes then differ from Stash's by 2–4 bits. That's fine for finding duplicates, but those hashes aren't identical to Stash's.
+
+> [!NOTE]
+> A full pass reads every image once. On a library of tens of millions of images that is tens of terabytes, so the network link to your storage usually sets the pace, not the CPU. `image_paths` limits the work to part of the library.
+
+---
+
 ## Running on several machines
 
 Start the script on as many machines as you like, all pointing at the same Stash:
@@ -256,6 +297,8 @@ Two nodes can still grab the same scene in a very small window, but the random p
 | Cover | Tagged with `cover_error_tag` |
 | Sprite or preview | Tagged with `media_error_tag` (or `hashing_error_tag` if unset) |
 | Marker media | Not tagged: logged and retried on the next run |
+| Image phash | The image gets `hashing_error_tag` |
+| Image thumbnail | The image gets `media_error_tag` (or `hashing_error_tag` if unset) |
 
 - Every failure is written to `error_log.txt` (`error_log_path`). The log rotates to `.1` when it passes 10 MB (`error_log_max_mb`).
 - A scene that fails is not retried within the same run.
@@ -341,6 +384,22 @@ Files go to `{marker_path}/markers/{oshash}/{seconds}.{mp4,webp,jpg}`, where `{s
 </details>
 
 <details>
+<summary><b>Images</b></summary>
+
+| Setting | Default | |
+|---|---|---|
+| `generate_image_phash` | `False` | Phash for images without one |
+| `generate_image_thumbnails` | `False` | 640 px thumbnails for images larger than 640 px |
+| `image_order` | `"alternate"` | Normal runs: `"alternate"` = an image batch after every scene batch, `"after"` = images once no scenes are left |
+| `image_paths` | `[]` | Only images under these Stash path prefixes (`[]` = all); `excluded_paths` apply too |
+| `image_batch_size` | `20` | Galleries per image batch |
+| `image_workers` | `None` | Worker processes; `None` = CPU cores − 1, at most one per 1.5 GB of available memory |
+| `image_fast_decode` | `False` | JPEG phash from a 1/8-size decode: much faster, about 1 in 10 hashes 2–4 bits off Stash's |
+| `image_thumbnail_path` | `<generated>/thumbnails` | Stash's thumbnails folder; defaults to `thumbnails/` beside `preview_path` |
+
+</details>
+
+<details>
 <summary><b>Hardware</b></summary>
 
 | Setting | Default | |
@@ -384,6 +443,14 @@ Standalone backfill (any scene missing the media)
   --marker-thumbnail-only   Only WebP animations
   --marker-screenshot-only  Only JPG screenshots
 
+Images (normal runs include them when enabled)
+  --images                  Images only: phash and/or thumbnails, as enabled
+  --generate-image-phash    Force image phashes on
+  --generate-image-thumbnails  Force image thumbnails on
+  --image-order {alternate,after}
+  --image-batch-size N      Galleries per image batch (default: 20)
+  --image-workers N         Image worker processes (default: CPU cores - 1, limited by memory)
+
 Hardware
   --vaapi / --novaapi       Force VAAPI on or off
   --nvenc                   Turn on NVIDIA NVENC
@@ -391,10 +458,11 @@ Hardware
 
 Utilities
   --health-check            Check the setup and exit
-  --status                  Backlog, claims and error counts across all nodes
-  --retry-errors            Process scenes with an error tag again
-  --clear-error-tags        Remove the error tags and exit
-  --clear-hashing-tags      Remove every "In Process" tag and exit (asks for 'yes' in a terminal; stop all nodes first)
+  --status                  Backlog, claims and error counts across all nodes (galleries and images too, when enabled)
+  --retry-errors            Process scenes with an error tag again (scenes only)
+  --clear-error-tags        Remove the error tags and exit (from images too, when image work is enabled)
+  --clear-hashing-tags      Remove every "In Process" tag and exit, galleries included when image work is enabled
+                            (asks for 'yes' in a terminal; stop all nodes first)
 ```
 
 ---
@@ -438,6 +506,13 @@ python tools/phash_compare.py run --ids sample.json --out results.jsonl
 python tools/phash_compare.py report results.jsonl
 ```
 
+**Check the image phash.** `tools/image_phash_compare.py` is read-only too. It hashes images that Stash has already hashed (Tasks → Generate → Image phashes) and reports how many match:
+
+```bash
+python tools/image_phash_compare.py --limit 0 --thumbnails     # every image with a phash, thumbnail sizes too
+python tools/image_phash_compare.py --path /data/galleries --fast
+```
+
 **Run the tests.** The tests need pytest and a `config.py` on the import path (a copy of `config.py.example` will do). Tests that need real ffmpeg or a VAAPI device skip themselves when those aren't available.
 
 ```bash
@@ -453,7 +528,7 @@ For how the code fits together, see [ARCHITECTURE.md](ARCHITECTURE.md). For rele
 MIT, see [LICENSE](LICENSE).
 
 - [Stash](https://github.com/stashapp/stash), the media organizer this was built for
-- [goimagehash](https://github.com/corona10/goimagehash), the perceptual hash algorithm the internal backend implements
+- [goimagehash](https://github.com/corona10/goimagehash), the perceptual hash algorithm the internal backend and the image phash implement
 - [Peolic's videohashes](https://github.com/peolic/videohashes), the default phash binary
 - Everyone who filed bugs and tested fixes
 

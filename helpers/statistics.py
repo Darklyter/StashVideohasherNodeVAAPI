@@ -7,7 +7,8 @@ from datetime import datetime
 class BatchStatistics:
     """Thread-safe statistics tracker for batch processing"""
 
-    def __init__(self):
+    def __init__(self, unit="scene"):
+        self.unit = unit
         self.lock = threading.Lock()
         self.total_scenes = 0
         self.successful = 0
@@ -52,7 +53,8 @@ class BatchStatistics:
             if not self.run_batches:
                 return None
             elapsed = time.time() - self.run_start
-            return (f"📈 Run total: {self.run_successful} succeeded, {self.run_failed} failed "
+            what = "Run total" if self.unit == "scene" else f"{self.unit.capitalize()} run total"
+            return (f"📈 {what}: {self.run_successful} succeeded, {self.run_failed} failed "
                     f"in {self.run_batches} batch(es), {self._format_duration(elapsed)}")
 
     def run_exit_code(self):
@@ -74,11 +76,11 @@ class BatchStatistics:
             lines = [
                 "",
                 "=" * 60,
-                "📊 Batch Summary",
+                "📊 Batch Summary" if self.unit == "scene" else f"📊 {self.unit.capitalize()} Batch Summary",
                 "=" * 60,
                 f"  ✅ Successful: {self.successful}/{self.total_scenes} ({success_rate:.1f}%)",
                 f"  ❌ Failed: {self.failed}/{self.total_scenes}",
-                f"  ⏱️  Average time per scene: {avg_time:.1f}s",
+                f"  ⏱️  Average time per {self.unit}: {avg_time:.1f}s",
                 f"  🎯 Total processing time: {self._format_duration(elapsed)}",
                 "=" * 60,
                 ""
@@ -99,5 +101,13 @@ class BatchStatistics:
             minutes = int((seconds % 3600) // 60)
             return f"{hours}h {minutes}m"
 
-# Global statistics instance
+def combined_exit_code(*stats):
+    """1 when the run attempted work and every item of every kind failed, else 0."""
+    failed = sum(s.run_failed for s in stats)
+    succeeded = sum(s.run_successful for s in stats)
+    return 1 if failed and not succeeded else 0
+
+
+# Global statistics instances
 batch_stats = BatchStatistics()
+image_stats = BatchStatistics(unit="image")

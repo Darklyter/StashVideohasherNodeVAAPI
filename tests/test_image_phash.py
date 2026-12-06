@@ -1,0 +1,482 @@
+"""
+Image phash and image thumbnails (generate_image_phash / generate_image_thumbnails):
+the hash arithmetic, thumbnails, zip reading, discovery, the Stash writes, the
+batch runner and how normal runs mix image batches with scene batches.
+"""
+
+import io
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+from PIL import Image
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import config
+from helpers import config_defaults  # noqa: F401  (fills in the image settings)
+from helpers import ffmpeg_utils, image_discovery, image_hash, image_processor, phash_generator, stash_utils
+from helpers.statistics import image_stats
+
+
+def _noise(w, h, seed=1):
+    rng = np.random.default_rng(seed)
+    base = rng.integers(0, 256, (h // 8 + 1, w // 8 + 1, 3), dtype=np.uint8)
+    return Image.fromarray(base).resize((w, h), Image.BILINEAR)   # smooth-ish, like a photo
+
+
+def _encode(img, fmt="JPEG", **kw):
+    out = io.BytesIO()
+    img.save(out, fmt, **kw)
+    return out.getvalue()
+
+
+class TestHashArithmetic(unittest.TestCase):
+    def test_resize_matches_the_sprite_resize(self):
+        for w, h in ((30, 20), (300, 200), (1000, 64), (64, 64), (701, 1203)):
+            img = _noise(w, h, seed=w)
+            ours = image_hash.resize64(np.asarray(img))
+            theirs = phash_generator._nfnt_resize_bilinear(img, 64, 64)
+            self.assertTrue((ours == theirs).all(), (w, h))
+
+    def test_lossless_images_hash_like_a_sprite(self):
+        img = _noise(900, 600)
+        self.assertEqual(image_hash.phash_image(_encode(img, "PNG")), phash_generator._phash_from_sprite(img))
+
+    def test_ycbcr_gray_follows_go(self):
+        # color.YCbCr{100, 200, 50}.RGBA() = (0, 33616, 58361) in Go; pixel2Gray of that
+        gray = image_hash.gray_from_ycbcr(np.array([[[100, 200, 50]]], dtype=np.uint8))[0, 0]
+        self.assertAlmostEqual(gray, 0.299 * 0 + 0.587 * (33616 // 257) + 0.114 * (58361 // 256))
+        # neutral chroma: the gray value is Y itself
+        for y in (0, 1, 127, 254, 255):
+            self.assertAlmostEqual(image_hash.gray_from_ycbcr(np.array([[[y, 128, 128]]], dtype=np.uint8))[0, 0], y)
+        # out-of-range results clamp to 0 / 0xffff like Go
+        self.assertAlmostEqual(image_hash.gray_from_ycbcr(np.array([[[255, 128, 255]]], dtype=np.uint8))[0, 0],
+                         0.299 * (0xFFFF // 257) + 0.587 * (((255 * 0x10101 - 46802 * 127) >> 8) // 257)
+                         + 0.114 * ((255 * 0x10101 >> 8) // 256))
+
+    def test_jpeg_paths(self):
+        img = _noise(1200, 800)
+        jpeg = _encode(img, quality=90)
+        value = image_hash.phash_image(jpeg)
+        self.assertRegex(value, r"^[0-9a-f]{16}$")
+        # the YCbCr path and the RGB path see the same picture: at most a bit pair apart
+        rgb = phash_generator._phash_from_sprite(Image.open(io.BytesIO(jpeg)).convert("RGB"))
+        self.assertLessEqual(bin(int(value, 16) ^ int(rgb, 16)).count("1"), 2)
+        fast = image_hash.phash_image(jpeg, fast=True)
+        self.assertLessEqual(bin(int(value, 16) ^ int(fast, 16)).count("1"), 6)
+        # grayscale JPEGs take the RGB path
+        gray = _encode(img.convert("L"))
+        self.assertRegex(image_hash.phash_image(gray), r"^[0-9a-f]{16}$")
+
+    def test_exif_rotation_is_ignored_like_go(self):
+        img = _noise(800, 600)
+        exif = Image.Exif()
+        exif[0x0112] = 6
+        self.assertEqual(image_hash.phash_image(_encode(img, exif=exif)), image_hash.phash_image(_encode(img)))
+
+    def test_huge_images_are_allowed(self):
+        self.assertIsNone(Image.MAX_IMAGE_PIXELS)
+
+
+class TestThumbnails(unittest.TestCase):
+    def test_path_layout(self):
+        md5 = "0123456789abcdef0123456789abcdef"
+        self.assertEqual(image_hash.thumbnail_path("/gen/thumbnails", md5),
+                         os.path.join("/gen/thumbnails", "01", "23", f"{md5}_640.jpg"))
+
+    def test_which_images_get_one(self):
+        self.assertTrue(image_hash.wants_thumbnail(641, 10, "jpeg"))
+        self.assertFalse(image_hash.wants_thumbnail(640, 640, "jpeg"))
+        self.assertFalse(image_hash.wants_thumbnail(4000, 3000, "gif"))
+
+    def test_size_quality_rotation(self):
+        thumb = Image.open(io.BytesIO(image_hash.thumbnail_jpeg(_encode(_noise(2000, 1000)))))
+        self.assertEqual((thumb.format, thumb.size), ("JPEG", (640, 320)))
+        self.assertNotIn("exif", thumb.info)
+        exif = Image.Exif()
+        exif[0x0112] = 6      # rotate 90: the thumbnail is upright, like vips makes it
+        rotated = Image.open(io.BytesIO(image_hash.thumbnail_jpeg(_encode(_noise(2000, 1000), exif=exif))))
+        self.assertEqual(rotated.size, (320, 640))
+        png = Image.open(io.BytesIO(image_hash.thumbnail_jpeg(_encode(_noise(1000, 700).convert("RGBA"), "PNG"))))
+        self.assertEqual(png.size, (640, 448))
+
+    def test_animated_images_get_none(self):
+        frames = [_noise(800, 700, seed=s) for s in (1, 2)]
+        out = io.BytesIO()
+        frames[0].save(out, "WEBP", save_all=True, append_images=frames[1:])
+        with self.assertRaises(image_hash.NotForThumbnail):
+            image_hash.thumbnail_jpeg(out.getvalue())
+
+
+class _RawNameInfo(zipfile.ZipInfo):
+    """A zip entry whose name bytes are written as given, without the UTF-8 flag (old zip tools)."""
+    raw = b""
+
+    def _encodeFilenameFlags(self):
+        return self.raw, self.flag_bits
+
+
+class TestReadingImages(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.jpeg = _encode(_noise(900, 700))
+        self.zip_path = os.path.join(self.dir, "gallery.zip")
+        with zipfile.ZipFile(self.zip_path, "w") as zf:
+            zf.writestr("sub/001.jpg", self.jpeg)
+            info = _RawNameInfo("x")
+            info.raw = "café 002.jpg".encode("utf-8")
+            zf.writestr(info, self.jpeg)
+        image_hash._zip_cache.close()
+
+    def _job(self, **kw):
+        job = {"image_id": "1", "file_id": "11", "zip_path": None, "member": None, "file_path": None,
+               "phash": True, "thumb_path": None, "fast": False}
+        job.update(kw)
+        return job
+
+    def test_zip_members_by_their_stash_names(self):
+        expected = image_hash.phash_image(self.jpeg)
+        for member in ("sub/001.jpg", "café 002.jpg"):
+            result = image_hash.process_image(self._job(zip_path=self.zip_path, member=member))
+            self.assertEqual(result["phash"], expected, member)
+            self.assertIsNone(result["phash_error"])
+
+    def test_missing_member_and_bad_data_are_errors_not_crashes(self):
+        result = image_hash.process_image(self._job(zip_path=self.zip_path, member="nope.jpg"))
+        self.assertIn("ZipMemberMissing", result["phash_error"])
+        bad = os.path.join(self.dir, "bad.jpg")
+        with open(bad, "wb") as f:
+            f.write(b"not an image")
+        thumb = os.path.join(self.dir, "t", "aa", "bb", "x_640.jpg")
+        result = image_hash.process_image(self._job(file_path=bad, thumb_path=thumb))
+        self.assertTrue(result["phash_error"] and result["thumb_error"])
+        self.assertFalse(os.path.exists(thumb))
+
+    def test_thumbnail_written_once_and_not_in_dry_run(self):
+        src = os.path.join(self.dir, "a.jpg")
+        with open(src, "wb") as f:
+            f.write(self.jpeg)
+        thumb = os.path.join(self.dir, "t", "aa", "bb", "x_640.jpg")
+        dry = image_hash.process_image(self._job(file_path=src, phash=False, thumb_path=thumb, dry_run=True))
+        self.assertEqual(dry["thumb"], "dry-run")
+        self.assertFalse(os.path.exists(thumb))
+        self.assertEqual(image_hash.process_image(self._job(file_path=src, phash=False, thumb_path=thumb))["thumb"], "written")
+        self.assertEqual(Image.open(thumb).size, (640, 498))
+        self.assertEqual(image_hash.process_image(self._job(file_path=src, phash=False, thumb_path=thumb))["thumb"], "exists")
+        self.assertEqual([n for n in os.listdir(os.path.dirname(thumb)) if n.endswith(".tmp")], [])
+
+
+def _image(image_id, path, phash=None, md5="ab" * 16, w=1000, h=800, tags=(), galleries=(), zip_path=None,
+           typename="ImageFile", fmt="jpeg"):
+    fps = [{"type": "md5", "value": md5}] + ([{"type": "phash", "value": phash}] if phash else [])
+    return {"id": str(image_id), "tags": [{"id": str(t)} for t in tags],
+            "galleries": [{"id": str(g)} for g in galleries],
+            "visual_files": [{"__typename": typename, "id": f"f{image_id}", "path": path, "width": w, "height": h,
+                              "format": fmt, "zip_file": {"path": zip_path} if zip_path else None,
+                              "fingerprints": fps}]}
+
+
+class TestDiscovery(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root)
+        for p in (patch.object(config, "hashing_error_tag", 102), patch.object(config, "media_error_tag", 103),
+                  patch.object(config, "image_paths", []), patch.object(config, "excluded_paths", [])):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_what_an_image_needs(self):
+        jobs = image_discovery.image_jobs(_image(1, "/g/a.zip/1.jpg", zip_path="/g/a.zip"), True, self.root)
+        self.assertEqual(len(jobs), 1)
+        self.assertTrue(jobs[0]["phash"])
+        self.assertEqual(jobs[0]["thumb_path"], image_hash.thumbnail_path(self.root, "ab" * 16))
+        self.assertEqual(jobs[0]["zip_stash_path"], "/g/a.zip")
+        # has a phash and the thumbnail exists: nothing to do
+        os.makedirs(os.path.dirname(jobs[0]["thumb_path"]))
+        open(jobs[0]["thumb_path"], "wb").close()
+        self.assertEqual(image_discovery.image_jobs(_image(1, "/g/1.jpg", phash="ff"), True, self.root), [])
+        # error tags stop the matching attempt only
+        self.assertEqual(image_discovery.image_jobs(_image(2, "/g/2.jpg", tags=[102]), True, None), [])
+        job = image_discovery.image_jobs(_image(2, "/g/2.jpg", md5="cd" * 16, tags=[102]), True, self.root)[0]
+        self.assertFalse(job["phash"])
+        self.assertTrue(job["thumb_path"])
+        self.assertEqual(image_discovery.image_jobs(_image(3, "/g/3.jpg", phash="ff", md5="ef" * 16, tags=[103]),
+                                                    True, self.root), [])
+        # small images, GIFs and video-backed images
+        self.assertEqual(image_discovery.image_jobs(_image(4, "/g/4.jpg", phash="ff", w=640, h=480), True, self.root), [])
+        self.assertEqual(image_discovery.image_jobs(_image(5, "/g/5.gif", phash="ff", fmt="gif"), True, self.root), [])
+        self.assertEqual(image_discovery.image_jobs(_image(6, "/g/6.mp4", typename="VideoFile"), True, self.root), [])
+
+    def test_image_paths_and_exclusions(self):
+        with patch.object(config, "image_paths", ["/keep/"]), patch.object(config, "excluded_paths", ["/keep/skip/"]):
+            self.assertTrue(image_discovery.image_jobs(_image(1, "/keep/a.jpg"), True, None))
+            self.assertFalse(image_discovery.image_jobs(_image(2, "/other/a.jpg"), True, None))
+            self.assertFalse(image_discovery.image_jobs(_image(3, "/keep/skip/a.jpg"), True, None))
+            f = image_discovery.image_filter()
+        self.assertEqual(f["path"]["modifier"], "MATCHES_REGEX")
+        self.assertEqual(f["AND"]["path"]["modifier"], "NOT_MATCHES_REGEX")
+
+    def test_one_pass_from_a_random_start_with_galleries_once(self):
+        pages = {
+            ("GREATER_THAN", 49): [_image(50, "/g/a.zip/1.jpg", galleries=[7]), _image(51, "/g/a.zip/2.jpg", galleries=[7]),
+                                   _image(52, "/loose/x.jpg"), _image(53, "/loose/y.jpg"), _image(54, "/done.jpg", phash="ff")],
+            ("BETWEEN", 1): [_image(3, "/g/b.zip/1.jpg", phash="ff", galleries=[8]), _image(4, "/g/b.zip/2.jpg", galleries=[8])],
+        }
+        calls = []
+
+        def find(f, find_filter):
+            key = (f["id"]["modifier"], f["id"]["value"])
+            calls.append((key, f["id"].get("value2")))
+            return pages.get(key, [])
+
+        with patch.object(image_discovery, "_find_images", side_effect=find), \
+             patch.object(image_discovery, "max_image_id", return_value=60):
+            units = list(image_discovery.iter_work_units(True, None, start_id=50, page_size=1000))
+        self.assertEqual([(u[0], u[1]) for u in units], [("gallery", "7"), ("loose", "/loose"), ("gallery", "8")])
+        self.assertEqual([j["image_id"] for j in units[1][2]], ["52", "53"])
+        self.assertEqual(calls, [(("GREATER_THAN", 49), None), (("BETWEEN", 1), 49)])
+
+
+class TestStashWrites(unittest.TestCase):
+    def setUp(self):
+        self.stash = MagicMock()
+        for p in (patch.object(stash_utils, "stash", self.stash), patch.object(config, "dry_run", False),
+                  patch.object(config, "hashing_tag", 101), patch.object(stash_utils, "_held_claims", {}),
+                  patch.object(stash_utils, "_heartbeat_loop", lambda: None),
+                  patch.object(config, "stale_claim_hours", 6)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_phashes_go_out_in_batched_requests(self):
+        pairs = [(str(i), f"{i:016x}") for i in range(stash_utils.PHASH_WRITE_CHUNK + 5)]
+        stash_utils.set_phashes(pairs)
+        self.assertEqual(self.stash.call_GQL.call_count, 2)
+        query, variables = self.stash.call_GQL.call_args_list[1].args
+        self.assertEqual(query.count("fileSetFingerprints"), 5)
+        self.assertEqual(variables["i0"], {"id": str(stash_utils.PHASH_WRITE_CHUNK),
+                                           "fingerprints": [{"type": "phash", "value": f"{100:016x}"}]})
+
+    def test_gallery_claim_release_and_heartbeat(self):
+        self.stash.call_GQL.return_value = {"findGallery": {"id": "7", "tags": [{"id": "101"}]}}
+        self.assertFalse(stash_utils.claim_gallery("7"))       # another node holds it
+        self.stash.call_GQL.return_value = {"findGallery": {"id": "7", "tags": []}}
+        self.assertTrue(stash_utils.claim_gallery("7"))
+        add = self.stash.call_GQL.call_args_list[-1].args
+        self.assertIn("bulkGalleryUpdate", add[0])
+        self.assertEqual(add[1]["input"], {"ids": ["7"], "tag_ids": {"ids": ["101"], "mode": "ADD"}})
+        key = stash_utils.GALLERY_KEY + "7"
+        self.assertIn(key, stash_utils._held_claims)
+        self.stash.call_GQL.reset_mock()
+        due = stash_utils._held_claims[key] + 6 * 3600 / 4
+        self.assertEqual(stash_utils.refresh_held_claims(now=due), [key])
+        modes = [c.args[1]["input"]["tag_ids"]["mode"] for c in self.stash.call_GQL.call_args_list]
+        self.assertEqual(modes, ["REMOVE", "ADD"])
+        self.stash.update_scenes.assert_not_called()
+        stash_utils.release_gallery("7")
+        self.assertNotIn(key, stash_utils._held_claims)
+        self.assertEqual(self.stash.call_GQL.call_args_list[-1].args[1]["input"]["tag_ids"]["mode"], "REMOVE")
+
+    def test_failures_tagged_per_tag_and_logged(self):
+        with patch.object(stash_utils, "_append_error_log") as log:
+            stash_utils.tag_images_error([("1", 102, "phash failed"), ("2", 102, "phash failed"), ("2", 103, "thumb failed")])
+        self.assertEqual(log.call_count, 3)
+        inputs = sorted((tuple(c.args[1]["input"]["ids"]), c.args[1]["input"]["tag_ids"]["ids"][0])
+                        for c in self.stash.call_GQL.call_args_list)
+        self.assertEqual(inputs, [(("1", "2"), "102"), (("2",), "103")])
+        self.assertIn("bulkImageUpdate", self.stash.call_GQL.call_args_list[0].args[0])
+
+
+class TestImageWork(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.jpeg = _encode(_noise(1000, 800))
+        self.zip_stash = "/stash/g/set.zip"
+        self.zip_local = os.path.join(self.dir, "set.zip")
+        with zipfile.ZipFile(self.zip_local, "w") as zf:
+            zf.writestr("001.jpg", self.jpeg)
+            zf.writestr("002.jpg", b"broken")
+        image_hash._zip_cache.close()
+        ffmpeg_utils.shutdown_event.clear()
+        for p in (patch.object(config, "generate_image_phash", True), patch.object(config, "generate_image_thumbnails", True),
+                  patch.object(config, "image_thumbnail_path", os.path.join(self.dir, "thumbs")),
+                  patch.object(config, "image_batch_size", 5), patch.object(config, "image_workers", 2),
+                  patch.object(config, "dry_run", False), patch.object(config, "hashing_error_tag", 102),
+                  patch.object(config, "media_error_tag", 103), patch.object(config, "image_paths", []),
+                  patch.object(config, "excluded_paths", []),
+                  patch.object(config, "translations", [{"orig": "/stash/", "local": self.dir + "/"}]),
+                  patch.object(image_processor, "release_stale_gallery_claims", return_value=[])):
+            p.start()
+            self.addCleanup(p.stop)
+        os.makedirs(os.path.join(self.dir, "g"))
+        shutil.move(self.zip_local, os.path.join(self.dir, "g", "set.zip"))
+        self.images = [_image(1, self.zip_stash + "/001.jpg", md5="aa" * 16, galleries=[7], zip_path=self.zip_stash),
+                       _image(2, self.zip_stash + "/002.jpg", md5="bb" * 16, galleries=[7], zip_path=self.zip_stash)]
+
+    def _run(self, executor_factory):
+        work = image_processor.ImageWork(executor_factory=executor_factory)
+        with patch.object(image_discovery, "max_image_id", return_value=2), \
+             patch.object(image_discovery, "_find_images",
+                          side_effect=lambda f, ff: self.images if ("galleries" in f or f["id"]["modifier"] == "GREATER_THAN") else []), \
+             patch.object(image_processor, "claim_gallery", return_value=True) as claim, \
+             patch.object(image_processor, "release_gallery") as release, \
+             patch.object(image_processor, "set_phashes") as stored, \
+             patch.object(image_processor, "tag_images_error") as tagged, \
+             patch("builtins.print"):
+            with patch("random.randint", return_value=1):
+                self.assertTrue(work.run_batch())
+            self.assertFalse(work.run_batch())          # one pass: nothing left
+            work.close()
+        return claim, release, stored, tagged
+
+    def test_gallery_end_to_end(self):
+        claim, release, stored, tagged = self._run(lambda n: ThreadPoolExecutor(n))
+        claim.assert_called_once_with("7")
+        release.assert_called_once_with("7")
+        (pairs,), _ = stored.call_args
+        self.assertEqual(pairs, [("f1", image_hash.phash_image(self.jpeg))])
+        failures = tagged.call_args.args[0]
+        self.assertEqual(sorted((f[0], f[1]) for f in failures), [("2", 102), ("2", 103)])
+        thumb = image_hash.thumbnail_path(config.image_thumbnail_path, "aa" * 16)
+        self.assertEqual(Image.open(thumb).size, (640, 512))
+        self.assertGreaterEqual(image_stats.run_failed, 1)
+
+    def test_real_worker_processes(self):
+        # the spawn pool really runs image_hash.process_image in child processes
+        claim, release, stored, tagged = self._run(None)
+        self.assertEqual(stored.call_args.args[0], [("f1", image_hash.phash_image(self.jpeg))])
+
+    def test_big_images_take_more_slots(self):
+        work = image_processor.ImageWork(executor_factory=lambda n: None)
+        work.capacity = 4
+        self.assertEqual(work._slots({"pixels": 10_000_000}), 1)
+        self.assertEqual(work._slots({"pixels": 108_000_000}), 3)
+        self.assertEqual(work._slots({"pixels": 500_000_000}), 4)
+
+    def test_worker_count(self):
+        with patch.object(config, "image_workers", None), patch("os.cpu_count", return_value=16):
+            with patch.object(ffmpeg_utils, "available_memory_mb", return_value=(64000, 65000)):
+                self.assertEqual(image_processor.worker_count(), 15)
+            with patch.object(ffmpeg_utils, "available_memory_mb", return_value=(4000, 8000)):
+                self.assertEqual(image_processor.worker_count(), 2)
+        with patch.object(config, "image_workers", 3):
+            self.assertEqual(image_processor.worker_count(), 3)
+
+    def test_zip_member_paths(self):
+        payload = image_processor.job_payload({"image_id": "1", "file_id": "2", "phash": True, "thumb_path": None,
+                                               "stash_path": self.zip_stash + "/sub/x.jpg", "zip_stash_path": self.zip_stash})
+        self.assertEqual(payload["zip_path"], os.path.join(self.dir, "g", "set.zip"))
+        self.assertEqual(payload["member"], "sub/x.jpg")
+        self.assertIsNone(payload["file_path"])
+
+
+@unittest.skipUnless(os.name == "posix", "parent watch is POSIX only")
+class TestOrphanedWorkers(unittest.TestCase):
+    def test_workers_exit_when_the_main_process_dies(self):
+        import subprocess
+        import time
+        project = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        script = "\n".join([
+            "import os, sys, multiprocessing",
+            "from concurrent.futures import ProcessPoolExecutor, wait",
+            f"sys.path.insert(0, {project!r})",
+            "from helpers import image_hash",
+            "if __name__ == '__main__':",
+            "    pool = ProcessPoolExecutor(2, mp_context=multiprocessing.get_context('spawn'),",
+            "                               initializer=image_hash.worker_init, initargs=(os.getpid(),))",
+            "    futures = [pool.submit(os.getpid) for _ in range(6)]",
+            "    # more workers may still be starting when the main process dies below",
+            "    print(' '.join(sorted({str(f.result()) for f in futures})), flush=True)",
+            "    os._exit(0)    # like a forced quit: no pool shutdown",
+        ])
+        out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+        pids = {int(p) for p in out.stdout.split()}
+        self.assertTrue(pids, out.stderr)
+        deadline = time.monotonic() + 15      # workers check every PARENT_CHECK_SECONDS (2 s)
+        while time.monotonic() < deadline and any(_alive(p) for p in pids):
+            time.sleep(0.2)
+        self.assertFalse([p for p in pids if _alive(p)])
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().split()[2] != "Z"
+    except OSError:
+        return True
+
+
+class TestNormalRunOrder(unittest.TestCase):
+    """image_order: 'alternate' puts an image batch after every scene batch, 'after' waits for the scenes."""
+
+    def _run(self, order, scene_batches=2, image_batches=2, once=False):
+        import phash_videohasher_main as main_mod
+        events = []
+        counts = iter([5] * scene_batches + [0])
+
+        class FakeImages:
+            exhausted = False
+
+            def __init__(self):
+                self.left = image_batches
+
+            def run_batch(self):
+                if self.left == 0:
+                    self.exhausted = True
+                    events.append("images-done")
+                    return False
+                self.left -= 1
+                events.append("images")
+                return True
+
+            def close(self):
+                pass
+
+        args = MagicMock(retry_errors=False)
+        with patch.object(config, "image_order", order), patch.object(config, "once", once), \
+             patch.object(config, "dry_run", False), patch.object(config, "batch_sleep", 0), \
+             patch.object(config, "filemask", None), \
+             patch.object(main_mod, "_normal_run_images", return_value=FakeImages()), \
+             patch.object(main_mod, "_release_stale_claims"), \
+             patch.object(main_mod, "get_total_scene_count", side_effect=lambda: next(counts)), \
+             patch.object(main_mod, "discover_scenes", return_value=[{"id": "1"}]), \
+             patch.object(main_mod, "run_batch", side_effect=lambda *a, **k: events.append("scenes")), \
+             patch.object(main_mod.ffmpeg_utils, "clean_tmp"), patch("builtins.print"):
+            main_mod.run_scenes(args, False, None)
+        return events
+
+    def test_alternate(self):
+        self.assertEqual(self._run("alternate"), ["scenes", "images", "scenes", "images", "images-done"])
+
+    def test_after(self):
+        self.assertEqual(self._run("after"), ["scenes", "scenes", "images", "images", "images-done"])
+
+    def test_once(self):
+        self.assertEqual(self._run("alternate", once=True), ["scenes", "images"])
+        self.assertEqual(self._run("after", once=True), ["scenes"])
+        self.assertEqual(self._run("after", scene_batches=0, once=True), ["images"])
+
+    def test_images_mode_needs_image_work_enabled(self):
+        import phash_videohasher_main as main_mod
+        from tests.test_followups import _run
+        with patch.object(config, "generate_image_phash", False), \
+             patch.object(config, "generate_image_thumbnails", False), patch("builtins.print"):
+            self.assertEqual(_run(["--images"]), 1)
+        with patch.object(config, "generate_image_phash", False), patch("builtins.print"):
+            self.assertEqual(_run(["--images", "--standalone-sprites", "--generate-image-phash"]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

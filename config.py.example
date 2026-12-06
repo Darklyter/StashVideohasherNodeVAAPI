@@ -155,6 +155,30 @@ marker_thumbnail_duration = 5      # WebP animation duration in seconds
 marker_thumbnail_fps      = 12     # WebP animation frame rate
 
 # ─────────────────────────────────────────────
+# Image Phash and Thumbnails
+# ─────────────────────────────────────────────
+# The same work as Stash's Tasks → Generate → "Image phashes" / "Image thumbnails", spread over
+# the nodes. Normal runs include it when enabled (see image_order); --images runs images only.
+# Work is claimed per gallery (the hashing tag goes on the gallery); a failed image gets
+# hashing_error_tag (phash) or media_error_tag (thumbnail). Images inside zip galleries are
+# read straight out of the zip; nothing is extracted to disk.
+generate_image_phash      = False  # --generate-image-phash: phash for images that have none
+generate_image_thumbnails = False  # --generate-image-thumbnails: 640 px JPEG thumbnails, as Stash makes them
+image_order      = "alternate"     # --image-order: how a normal run mixes images with scenes:
+                                   #   "alternate" — one image batch after every scene batch
+                                   #   "after"     — image batches only once no scenes are left
+image_paths      = []              # Only images under these Stash path prefixes, e.g. ['/data/galleries/'] ([] = all).
+                                   # excluded_paths apply to images too. --filemask does not (scenes only).
+image_batch_size = 20              # --image-batch-size: galleries per image batch
+image_workers    = None            # --image-workers: worker processes; None = CPU cores - 1, at most one per 1.5 GB
+                                   # of available memory. Images over 40 MP count as 2+ workers while they run.
+image_fast_decode = False          # JPEG phash from a 1/8-size decode: ~25x faster on large images, but about 1 in 10
+                                   # hashes then differ from Stash's by 2-4 bits (fine for duplicate search, not exact)
+# Stash's generated thumbnails folder, as seen from this machine. Optional: defaults to the
+# thumbnails/ folder beside preview_path (<generated>/thumbnails).
+# image_thumbnail_path = r"Y:/stash/generated/thumbnails" if windows else "/mnt/stash/generated/thumbnails"
+
+# ─────────────────────────────────────────────
 # Error Logging
 # ─────────────────────────────────────────────
 error_log_path   = "error_log.txt"  # Path for the error log file

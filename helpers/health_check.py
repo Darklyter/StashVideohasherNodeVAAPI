@@ -55,12 +55,14 @@ def check_ffmpeg_available():
 def check_output_paths(media=None):
     """
     Verify output paths are writable. `media` is the set of outputs this run
-    writes ('sprite', 'preview', 'marker'); None = what the generate_* settings enable.
+    writes ('sprite', 'preview', 'marker', 'image_thumbnail'); None = what the generate_*
+    settings enable.
     """
     if media is None:
         media = {name for name, on in (("sprite", config.generate_sprite),
                                        ("preview", config.generate_preview),
-                                       ("marker", config.generate_markers)) if on}
+                                       ("marker", config.generate_markers),
+                                       ("image_thumbnail", config.generate_image_thumbnails)) if on}
     paths_to_check = []
 
     if "sprite" in media:
@@ -71,6 +73,9 @@ def check_output_paths(media=None):
 
     if "marker" in media:
         paths_to_check.append(("Marker path", config.marker_path))
+
+    if "image_thumbnail" in media:
+        paths_to_check.append(("Image thumbnail path", config.image_thumbnail_path))
 
     for name, path in paths_to_check:
         if not os.path.exists(path):
@@ -163,6 +168,16 @@ def check_temp_directory():
     except Exception as e:
         return False, f"Cannot write to temp directory: {e}"
 
+def check_image_support():
+    """Image phash and thumbnails need numpy, scipy and Pillow (the image work runs in Python)."""
+    try:
+        import numpy
+        import scipy
+        import PIL
+        return True, f"numpy {numpy.__version__}, scipy {scipy.__version__}, Pillow {PIL.__version__}"
+    except ImportError as e:
+        return False, f"Missing dependency: {e} — run: pip install numpy scipy Pillow"
+
 def run_health_check(vaapi_device=None, media=None):
     """Run all health checks and return results. `media`: see check_output_paths."""
     checks = [
@@ -173,6 +188,8 @@ def run_health_check(vaapi_device=None, media=None):
         ("Output Paths", lambda: check_output_paths(media)),
         ("Temp Directory", check_temp_directory),
     ]
+    if config.generate_image_phash or config.generate_image_thumbnails:
+        checks.append(("Image Support", check_image_support))
 
     if vaapi_device:
         checks.append(("VAAPI Device", lambda: check_vaapi_device(vaapi_device)))

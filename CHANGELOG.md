@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - Unreleased
+
+### Added
+- **Image phash and image thumbnails** - Nodes can do Stash's "Image phashes" and "Image thumbnails" generate tasks, spread over the nodes like the video work. Off by default: `generate_image_phash` and `generate_image_thumbnails`
+  - Normal runs include image batches, set by `image_order`: `"alternate"` (default) runs one image batch after every scene batch, `"after"` only once no scenes are left. `--images` runs images only
+  - Galleries are the unit of work and are claimed with the hashing tag, with the same heartbeat and stale-claim recovery as scenes. Images in zip galleries are read straight out of the zip; nothing is extracted to disk
+  - The phash follows Stash's Go decoder step by step (JPEGs are resized in YCbCr like Go's `image.YCbCr` path). Checked against 231 images Stash hashed itself, 0.7–108 MP: 230 identical, 1 off by 2 bits
+  - Thumbnails are 640 px JPEGs (quality 70, metadata stripped, EXIF rotation applied) at the path Stash looks for: `<generated>/thumbnails/<md5[0:2]>/<md5[2:4]>/<md5>_640.jpg`. GIFs and animated WebPs get none
+  - Hashing runs in worker processes (`image_workers`, default CPU cores − 1, at most one per 1.5 GB of available memory); images over 40 MP count as two or more workers
+  - A failed image phash gets `hashing_error_tag` and a failed thumbnail `media_error_tag`, on the image
+  - Settings: `image_paths` (limit to path prefixes), `image_batch_size` (default 20 galleries), `image_fast_decode` (1/8-size JPEG decode: much faster, about 1 in 10 hashes 2–4 bits off), `image_thumbnail_path` (default `thumbnails/` beside `preview_path`)
+  - CLI: `--images`, `--generate-image-phash`, `--generate-image-thumbnails`, `--image-order`, `--image-batch-size`, `--image-workers`
+  - `--status`, `--clear-error-tags` and `--clear-hashing-tags` cover galleries and images when image work is enabled
+- **`tools/image_phash_compare.py`** - Read-only check of the image phash, and thumbnail sizes, against what Stash generated
+
 ## [1.5.1] - 2026-12-06
 
 ### Fixed

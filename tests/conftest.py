@@ -18,3 +18,7 @@ config.stash_scheme = "http"
 config.stash_host = "127.0.0.1"
 config.stash_port = 9          # discard port: nothing listens, connections are refused at once
 config.stash_api_key = None
+
+# A node's config.py may turn image work on; tests that want it switch it on themselves
+config.generate_image_phash = False
+config.generate_image_thumbnails = False
