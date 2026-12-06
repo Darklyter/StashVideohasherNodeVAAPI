@@ -196,7 +196,10 @@ python phash_videohasher_main.py --once --batch-size 25   # one batch, then exit
 python phash_videohasher_main.py --status                 # backlog, claims and error counts across all nodes
 python phash_videohasher_main.py --dry-run --verbose      # show what one batch would do, change nothing
 python phash_videohasher_main.py --filemask "JoonMali*"   # only files whose name matches (* and ? only)
+python phash_videohasher_main.py --path-filter "Dane Jones"   # only paths containing this text (videos and images)
 ```
+
+`--path-filter TEXT` limits every mode to videos, galleries and images whose full path (folders included) contains `TEXT`, ignoring case. Repeat it to allow several texts. Unlike `--filemask`, it works for images too, so `--images --path-filter "Dane Jones" --once` tries image work on one studio. With images, matching galleries are found in one query (about 30 s on a 400k-gallery library); after them, images that are in no gallery are searched by path, which makes Stash read every image path and can take several minutes. Galleries match by their own path, so an image whose file name contains the text inside a gallery that doesn't match is not picked.
 
 A run picks scenes that have no phash yet. For each one it makes the phash and the cover, plus whatever is enabled in `config.py`:
 
@@ -222,8 +225,8 @@ python phash_videohasher_main.py --standalone-sprites --standalone-previews --st
 - Each mode scans the library once per run. With `--once`, each mode runs a single batch.
 - Scenes are claimed like in a normal run, so several nodes can backfill together.
 - Scenes whose file this node can't reach are skipped without an error tag.
-- Sprite and preview modes skip scenes with the phash or media error tag, and they honour `--filemask`.
-- Marker mode honours neither error tags nor `--filemask`.
+- Sprite and preview modes skip scenes with the phash or media error tag, and they honour `--filemask` and `--path-filter`.
+- Marker mode honours neither error tags nor `--filemask`, but it does honour `--path-filter`.
 - To make only one kind of marker media, add `--marker-preview-only`, `--marker-thumbnail-only` or `--marker-screenshot-only`.
 
 ### Stopping
@@ -306,7 +309,7 @@ Use the same `stale_claim_hours` on every node. A node refreshes its claims on i
 
 - Every failure is written to `error_log.txt` (`error_log_path`). The log rotates to `.1` when it passes 10 MB (`error_log_max_mb`).
 - A scene that fails is not retried within the same run.
-- Scenes with an error tag are skipped until you deal with them. Either command below respects `--filemask` and `excluded_paths`:
+- Scenes with an error tag are skipped until you deal with them. Either command below respects `--filemask`, `--path-filter` and `excluded_paths`:
 
 ```bash
 python phash_videohasher_main.py --retry-errors       # clear the tags batch by batch and process those scenes again
@@ -432,6 +435,7 @@ Basic options
   --verbose                 Progress bars and more detail
   --debug                   Also print ffmpeg commands and timings
   --filemask PATTERN        Only files whose name matches (* and ? only); not used by --standalone-markers
+  --path-filter TEXT        Only videos, galleries and images whose path contains TEXT (any case); repeatable
   --version                 Print the version
 
 Normal runs (scenes without a phash)

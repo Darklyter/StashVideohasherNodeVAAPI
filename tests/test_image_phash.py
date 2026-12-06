@@ -301,6 +301,65 @@ class TestDiscovery(unittest.TestCase):
         self.assertEqual([j["image_id"] for j in units[1][2]], ["52", "53"])
         self.assertEqual(calls, [(("GREATER_THAN", 49), None), (("BETWEEN", 1), 49)])
 
+    def test_path_filter_lists_matching_galleries_then_loose_images(self):
+        gallery_images = {
+            "7": [_image(1, "/g/Dane Jones/a.zip/1.jpg", galleries=[7], zip_path="/g/Dane Jones/a.zip")],
+            "8": [_image(2, "/g/Dane Jones/b.zip/1.jpg", phash="ff", galleries=[8])],    # nothing to do
+        }
+        filters = []
+
+        def find(f, find_filter):
+            filters.append(f)
+            if "galleries" in f and f["galleries"]["modifier"] == "INCLUDES":
+                return gallery_images[f["galleries"]["value"][0]]
+            self.assertEqual(f["galleries"]["modifier"], "IS_NULL")
+            return [_image(9, "/loose/dane jones/x.jpg"), _image(10, "/loose/other/y.jpg")]
+
+        with patch.object(config, "path_filter", ["Dane Jones"], create=True), \
+             patch.object(image_discovery, "matching_gallery_ids", return_value=["7", "8"]), \
+             patch.object(image_discovery, "_find_images", side_effect=find), \
+             patch.object(image_discovery, "max_image_id", side_effect=AssertionError("no full scan")), \
+             patch("builtins.print"):
+            units = list(image_discovery.iter_work_units(True, None, page_size=1000))
+        self.assertEqual([(u[0], u[1]) for u in units], [("gallery", "7"), ("loose", "/loose/dane jones")])
+        self.assertEqual([j["image_id"] for j in units[1][2]], ["9"])     # client-side check drops y.jpg
+        for f in filters:       # every image query carries the path regex
+            self.assertEqual(f["path"], {"value": "(?i)(Dane\\ Jones)", "modifier": "MATCHES_REGEX"})
+
+
+class TestPathFilter(unittest.TestCase):
+    def test_texts_regex_and_client_check(self):
+        from helpers import paths
+        with patch.object(config, "path_filter", None, create=True):
+            self.assertIsNone(paths.path_filter_regex())
+            self.assertTrue(paths.matches_path_filter("/anything"))
+        with patch.object(config, "path_filter", "Dane Jones", create=True):
+            self.assertEqual(paths.path_filters(), ["Dane Jones"])
+            self.assertTrue(paths.matches_path_filter("/x/DANE JONES/1.mp4"))
+            self.assertFalse(paths.matches_path_filter("/x/Dane/1.mp4"))
+        with patch.object(config, "path_filter", ["a.b", "(c)"], create=True):
+            self.assertEqual(paths.path_filter_regex(), r"(?i)(a\.b|\(c\))")
+
+    def test_scene_filter_chains_filemask_and_path_filter(self):
+        with patch.object(config, "filemask", "*.mp4"), patch.object(config, "path_filter", ["Studio"], create=True), \
+             patch.object(config, "excluded_paths", ["/skip/"]):
+            f = stash_utils.pending_scene_filter()
+            self.assertEqual(f["path"]["modifier"], "NOT_MATCHES_REGEX")
+            self.assertIn("mp4", f["AND"]["path"]["value"])
+            self.assertEqual(f["AND"]["AND"]["path"]["value"], "(?i)(Studio)")
+            files = lambda *p: {"files": [{"path": x} for x in p]}
+            self.assertTrue(stash_utils.scene_matches_local_filters(files("/a/studio/1.mp4")))
+            self.assertFalse(stash_utils.scene_matches_local_filters(files("/a/other/1.mp4")))
+
+    def test_cli_flag_repeats(self):
+        from tests.test_followups import _parsed_args
+        import phash_videohasher_main as main_mod
+        with patch.object(config, "path_filter", None, create=True):     # main() applies the flags itself
+            args = _parsed_args(["--path-filter", "A", "--path-filter", "B"])
+            config.path_filter = None
+            main_mod.apply_cli_args(args)
+            self.assertEqual(config.path_filter, ["A", "B"])
+
 
 class TestStashWrites(unittest.TestCase):
     def setUp(self):

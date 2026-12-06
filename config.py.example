@@ -103,6 +103,8 @@ verbose     = False  # --verbose:      Display additional info including progres
 debug       = False  # --debug:        Enable debug output including step notifications and ffmpeg commands
 filemask    = None   # --filemask:     Only files whose name matches (e.g. 'JoonMali*'). Only * and ? are
                      #                 wildcards and the whole file name must match. Not used by marker mode.
+path_filter = None   # --path-filter:  Only videos, galleries and images whose path contains this text, in
+                     #                 any case, e.g. "Dane Jones"; a list for several. Used by every mode.
 
 # ─────────────────────────────────────────────
 # Hardware Acceleration
@@ -169,7 +171,7 @@ image_order      = "alternate"     # --image-order: how a normal run mixes image
                                    #   "alternate" — one image batch after every scene batch
                                    #   "after"     — image batches only once no scenes are left
 image_paths      = []              # Only images under these Stash path prefixes, e.g. ['/data/galleries/'] ([] = all).
-                                   # excluded_paths apply to images too. --filemask does not (scenes only).
+                                   # excluded_paths and path_filter apply to images too. --filemask does not (scenes only).
 image_batch_size = 20              # --image-batch-size: galleries per image batch
 image_workers    = None            # --image-workers: worker processes; None = CPU cores - 1, at most one per 1.5 GB
                                    # of available memory. Images over 40 MP count as 2+ workers while they run.

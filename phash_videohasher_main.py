@@ -72,6 +72,8 @@ def apply_cli_args(args):
             setattr(config, target, value)
     if args.filemask:
         config.filemask = args.filemask
+    if args.path_filter:
+        config.path_filter = args.path_filter
     if args.nvenc:
         config.nvenc = True
     if args.hw_priority:
@@ -765,6 +767,7 @@ Images — phash and/or 640 px thumbnails (generate_image_phash / generate_image
 
 Other useful options:
   python %(prog)s --filemask "JoonMali*" --once --verbose
+  python %(prog)s --images --path-filter "Dane Jones" --once --verbose
   python %(prog)s --standalone-markers --dry-run --verbose
   python %(prog)s --vaapi --once --verbose
   python %(prog)s --novaapi --once --verbose
@@ -788,6 +791,8 @@ Other useful options:
     basic.add_argument("--debug", action="store_true", default=None, help="Enable debug output including step notifications and ffmpeg commands")
     basic.add_argument("--once", action="store_true", default=None, help="Run a single batch and exit (don't loop)")
     basic.add_argument("--filemask", type=str, help="Filter scenes by filename pattern (e.g., 'JoonMali*' or '*.mp4')")
+    basic.add_argument("--path-filter", action="append", metavar="TEXT",
+                       help="Only videos, galleries and images whose path contains TEXT (any case); repeat for several")
 
     # Integrated scene processing
     integrated = parser.add_argument_group('Integrated Scene Processing', 'Enable media generation during scene processing')

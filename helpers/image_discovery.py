@@ -11,6 +11,10 @@
 # Work units: a gallery (all its images, fetched again after the gallery is
 # claimed, so the state is current), or a group of images that are in no
 # gallery (one folder or zip on one page; not claimed, re-doing one is harmless).
+#
+# With --path-filter, galleries whose path contains the text are listed first
+# (one query), then images outside galleries are searched by path. That second
+# search makes Stash read every image path, which takes minutes on a large library.
 
 import os
 import random
@@ -18,8 +22,8 @@ import re
 
 import config
 from helpers.image_hash import thumbnail_path, wants_thumbnail
-from helpers.paths import is_excluded
-from helpers.stash_utils import stash, media_error_tag
+from helpers.paths import is_excluded, matches_path_filter, path_filter_regex, path_filters
+from helpers.stash_utils import and_criteria, stash, media_error_tag
 
 PAGE_SIZE = 1000
 
@@ -34,24 +38,22 @@ _FIND_IMAGES = ("query($f: ImageFilterType, $ff: FindFilterType) { findImages(im
 
 
 def image_filter():
-    """Server-side part of the image selection: image_paths and excluded_paths."""
-    f = {}
+    """Server-side part of the image selection: image_paths, excluded_paths and --path-filter."""
+    criteria = []
     if config.image_paths:
-        f["path"] = {"value": "^(" + "|".join(re.escape(p) for p in config.image_paths) + ")",
-                     "modifier": "MATCHES_REGEX"}
+        criteria.append({"path": {"value": "^(" + "|".join(re.escape(p) for p in config.image_paths) + ")",
+                                  "modifier": "MATCHES_REGEX"}})
     if config.excluded_paths:
-        exclude = {"path": {"value": "^(" + "|".join(re.escape(p) for p in config.excluded_paths) + ")",
-                            "modifier": "NOT_MATCHES_REGEX"}}
-        if f:
-            f["AND"] = exclude
-        else:
-            f = exclude
-    return f
+        criteria.append({"path": {"value": "^(" + "|".join(re.escape(p) for p in config.excluded_paths) + ")",
+                                  "modifier": "NOT_MATCHES_REGEX"}})
+    if path_filter_regex():
+        criteria.append({"path": {"value": path_filter_regex(), "modifier": "MATCHES_REGEX"}})
+    return and_criteria(dict(criteria[0]), criteria[1:]) if criteria else {}
 
 
 def in_image_paths(stash_path):
-    """Client-side check of image_paths / excluded_paths (the same rules as image_filter)."""
-    if is_excluded(stash_path):
+    """Client-side check of image_paths / excluded_paths / --path-filter (the same rules as image_filter)."""
+    if is_excluded(stash_path) or not matches_path_filter(stash_path):
         return False
     return not config.image_paths or any(stash_path.startswith(p) for p in config.image_paths)
 
@@ -68,9 +70,9 @@ def max_image_id():
     return int(images[0]["id"]) if images else 0
 
 
-def iter_image_pages(start_id, page_size=PAGE_SIZE):
+def iter_image_pages(start_id, page_size=PAGE_SIZE, base=None):
     """Pages of images in id order: from start_id up to the end, then from the start up to start_id."""
-    base = image_filter()
+    base = image_filter() if base is None else base
     ranges = [(start_id, None), (1, start_id - 1)]
     for low, high in ranges:
         cursor = low - 1
@@ -143,12 +145,44 @@ def iter_work_units(want_phash, thumb_root, start_id=None, page_size=PAGE_SIZE):
       ("gallery", gallery_id, None)  — claim it, then fetch its jobs with gallery_jobs()
       ("loose", folder_or_zip, jobs) — images in no gallery, jobs ready to run
     """
+    if path_filters():
+        yield from _filtered_units(want_phash, thumb_root, page_size)
+        return
     top = max_image_id()
     if not top:
         return
     start = start_id or random.randint(1, top)
+    yield from _units_from_pages(iter_image_pages(start, page_size), want_phash, thumb_root)
+
+
+def matching_gallery_ids():
+    """Ids of the galleries whose path (folder or zip) matches --path-filter."""
+    found = stash.call_GQL(
+        "query($f: GalleryFilterType) { findGalleries(gallery_filter: $f, filter: {per_page: -1}) "
+        "{ galleries { id } } }",
+        {"f": {"path": {"value": path_filter_regex(), "modifier": "MATCHES_REGEX"}}})
+    return [str(g["id"]) for g in ((found or {}).get("findGalleries") or {}).get("galleries") or []]
+
+
+def _filtered_units(want_phash, thumb_root, page_size):
+    """--path-filter: matching galleries in random order, then matching images in no gallery."""
+    note = " | ".join(path_filters())
+    galleries = matching_gallery_ids()
+    random.shuffle(galleries)       # nodes started together take different galleries first
+    print(f"🔎 Path filter '{note}': {len(galleries)} matching galleries")
+    for gallery_id in galleries:
+        # Read-only look first: claiming a gallery that needs nothing would still write to it
+        if gallery_jobs(gallery_id, want_phash, thumb_root):
+            yield ("gallery", gallery_id, None)
+    print(f"🔎 Path filter '{note}': searching images outside galleries "
+          f"(Stash reads every image path; this can take several minutes)...")
+    loose_filter = dict(image_filter(), galleries={"value": [], "modifier": "IS_NULL"})
+    yield from _units_from_pages(iter_image_pages(1, page_size, base=loose_filter), want_phash, thumb_root)
+
+
+def _units_from_pages(pages, want_phash, thumb_root):
     seen = set()
-    for page in iter_image_pages(start, page_size):
+    for page in pages:
         loose = {}
         for image in page:
             galleries = image.get("galleries") or []

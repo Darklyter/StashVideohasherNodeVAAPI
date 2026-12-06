@@ -3,6 +3,7 @@
 import random
 
 import config
+from helpers.paths import path_filters
 from helpers.stash_utils import (
     stash, pending_scene_filter, scene_matches_local_filters, get_total_scene_count, skip_this_run,
 )
@@ -36,6 +37,8 @@ def discover_scenes(total_count=None):
     # This helps distribute work across multiple systems
     selected_page = random.randint(1, total_pages)
     mask_note = f", filemask: {config.filemask}" if config.filemask else ""
+    if path_filters():
+        mask_note += f", path filter: {' | '.join(path_filters())}"
     print(f"🎯 Selected page {selected_page} of {total_pages} (batch size: {config.per_page}, total: {total_count}{mask_note})")
 
     # Step 4: Fetch the selected page of scenes with full metadata

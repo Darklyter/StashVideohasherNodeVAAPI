@@ -37,6 +37,7 @@ DEFAULTS = {
     "verbose": False,
     "debug": False,
     "filemask": None,
+    "path_filter": None,
     "vaapi": True,
     "nvenc": False,
     "cuda_decode": None,

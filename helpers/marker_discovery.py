@@ -2,7 +2,7 @@
 
 import os
 from helpers.stash_utils import stash
-from helpers.paths import translate_path, is_excluded
+from helpers.paths import translate_path, is_excluded, matches_path_filter
 import config
 
 _PAGE_SIZE = 100
@@ -71,7 +71,7 @@ def discover_missing_markers(limit=None):
             if not oshash or not video_path:
                 continue
 
-            if is_excluded(video_path):
+            if is_excluded(video_path) or not matches_path_filter(video_path):
                 continue
 
             marker_dir = os.path.join(config.marker_path, "markers", oshash)

@@ -8,7 +8,7 @@ import time
 from datetime import datetime
 
 import config
-from helpers.paths import is_excluded
+from helpers.paths import is_excluded, matches_path_filter, path_filter_regex
 
 
 # Every Stash request gets a timeout, and temporary failures (Stash restarting,
@@ -253,8 +253,21 @@ def pending_scene_filter():
             "value": "^(" + "|".join(re.escape(ep) for ep in config.excluded_paths) + ")",
             "modifier": "NOT_MATCHES_REGEX",
         }
+    extra = []
     if config.filemask:
-        f["AND"] = {"path": {"value": _glob_to_regex(config.filemask), "modifier": "MATCHES_REGEX"}}
+        extra.append({"path": {"value": _glob_to_regex(config.filemask), "modifier": "MATCHES_REGEX"}})
+    if path_filter_regex():
+        extra.append({"path": {"value": path_filter_regex(), "modifier": "MATCHES_REGEX"}})
+    return and_criteria(f, extra)
+
+def and_criteria(f, extra):
+    """Chain criteria onto a Stash filter with nested AND (one field per level)."""
+    node = f
+    for criterion in extra:
+        while "AND" in node:
+            node = node["AND"]
+        node["AND"] = dict(criterion)
+        node = node["AND"]
     return f
 
 def matches_filemask(path):
@@ -273,6 +286,8 @@ def scene_matches_local_filters(scene):
     if not files:
         return False
     if is_excluded(files[0].get('path', '')):
+        return False
+    if not any(matches_path_filter(f.get('path', '')) for f in files):
         return False
     return any(matches_filemask(f.get('path', '')) for f in files)
 
@@ -322,7 +337,8 @@ def iter_scenes_with_files(page_size=100):
                         break
                 if oshash:
                     break
-            if not oshash or not video_path or is_excluded(video_path) or not matches_filemask(video_path):
+            if (not oshash or not video_path or is_excluded(video_path) or not matches_filemask(video_path)
+                    or not matches_path_filter(video_path)):
                 continue
             yield scene, video_path, oshash, duration
 
