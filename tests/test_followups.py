@@ -70,6 +70,36 @@ class TestMultiStreamIsNotAGpuFailure(unittest.TestCase):
         self.assertFalse(any("decode failed" in str(c) for c in out.call_args_list))
 
 
+class TestGpuFailureCounting(unittest.TestCase):
+    def setUp(self):
+        phash_generator._gpu_failures = 0
+        phash_generator._gpu_disabled = False
+        phash_generator._gpu_reported = False
+        self.addCleanup(setattr, phash_generator, "_gpu_disabled", False)
+        self.addCleanup(setattr, phash_generator, "_gpu_failures", 0)
+
+    def _hash(self, software):
+        with patch.object(phash_generator, "_extract_frames_hw", side_effect=RuntimeError("decode error")), \
+             patch.object(phash_generator, "_extract_frame", software), \
+             patch.object(phash_generator, "_get_duration", return_value=10.0), \
+             patch.object(ffmpeg_utils, "probe_rotation", return_value=0), \
+             patch("builtins.print"):
+            return phash_generator.compute_phash("/x.mkv", hw="vaapi", device="/dev/dri/renderD128")
+
+    def test_file_that_fails_in_software_too_is_not_a_gpu_failure(self):
+        for _ in range(phash_generator.GPU_FAILURE_LIMIT + 1):
+            with self.assertRaises(RuntimeError):
+                self._hash(MagicMock(side_effect=RuntimeError("past the end")))
+        self.assertEqual(phash_generator._gpu_failures, 0)
+        self.assertFalse(phash_generator._gpu_disabled)
+
+    def test_gpu_failure_with_working_software_counts(self):
+        from PIL import Image
+        self._hash(MagicMock(return_value=Image.new("RGB", (160, 120))))
+        self.assertEqual(phash_generator._gpu_failures, 1)
+        self.assertEqual(phash_generator.last_decoder, "software")
+
+
 class TestUtilityCommandsWithStashDown(unittest.TestCase):
     def _assert_clean_failure(self, argv, target):
         with patch.object(main_mod, target, side_effect=ConnectionError("Connection refused")), \
@@ -92,7 +122,9 @@ class TestUtilityCommandsWithStashDown(unittest.TestCase):
 class TestHealthCheckCoversStandaloneOutputs(unittest.TestCase):
     def test_missing_sprite_path_fails_when_sprites_are_made(self):
         missing = os.path.join(tempfile.gettempdir(), "phash-test-no-such-dir")
-        with patch.object(config, "sprite_path", missing), patch.object(config, "generate_sprite", False):
+        # Nothing else is made, so this node's own preview/marker paths don't matter
+        with patch.object(config, "sprite_path", missing), patch.object(config, "generate_sprite", False), \
+             patch.object(config, "generate_preview", False), patch.object(config, "generate_markers", False):
             self.assertTrue(health_check.check_output_paths()[0])
             ok, message = health_check.check_output_paths({"sprite"})
         self.assertFalse(ok)
@@ -127,29 +159,35 @@ class TestClaimHeartbeat(unittest.TestCase):
         self.interval = 6 * 3600 / 4
 
     def _tag_calls(self):
-        return [(c.args[0]["ids"], c.args[0]["tag_ids"]["mode"]) for c in self.stash.update_scenes.call_args_list]
+        calls = []
+        for c in self.stash.call_GQL.call_args_list:
+            self.assertIn("RefreshClaims", c.args[0])     # REMOVE and ADD go in one request
+            v = c.args[1]
+            calls += [(v[k]["ids"], v[k]["tag_ids"]["mode"]) for k in ("remove", "add")]
+        return calls
 
     def test_only_old_claims_are_refreshed_remove_then_add(self):
         stash_utils.claim_scene("1")
         time.sleep(0.01)
         stash_utils.claim_scene("2")
         claimed_2 = stash_utils._held_claims["2"]
-        self.stash.update_scenes.reset_mock()
+        self.stash.call_GQL.reset_mock()
         now = claimed_2 + self.interval - 0.001     # "1" is due, "2" not yet
         self.assertEqual(stash_utils.refresh_held_claims(now=now), ["1"])
+        self.assertEqual(self.stash.call_GQL.call_count, 1)
         self.assertEqual(self._tag_calls(), [(["1"], "REMOVE"), (["1"], "ADD")])
-        self.stash.update_scenes.reset_mock()
+        self.stash.call_GQL.reset_mock()
         self.assertEqual(stash_utils.refresh_held_claims(now=now), [])   # "1" just refreshed, "2" not due
-        self.stash.update_scenes.assert_not_called()
+        self.stash.call_GQL.assert_not_called()
 
     def test_released_or_errored_scenes_are_not_reclaimed(self):
         stash_utils.claim_scene("1")
         stash_utils.claim_scene("2")
         stash_utils.release_scene("1")
         stash_utils.tag_scene_error("2", 102)
-        self.stash.update_scenes.reset_mock()
+        self.stash.call_GQL.reset_mock()
         self.assertEqual(stash_utils.refresh_held_claims(now=time.monotonic() + self.interval * 2), [])
-        self.stash.update_scenes.assert_not_called()
+        self.stash.call_GQL.assert_not_called()
 
     def test_standalone_claims_are_refreshed_until_the_last_release(self):
         with patch.object(stash_utils, "is_scene_claimed", return_value=False), \
@@ -164,10 +202,10 @@ class TestClaimHeartbeat(unittest.TestCase):
     def test_failed_refresh_is_retried(self):
         stash_utils.claim_scene("1")
         later = time.monotonic() + self.interval
-        self.stash.update_scenes.side_effect = ConnectionError("down")
+        self.stash.call_GQL.side_effect = ConnectionError("down")
         with self.assertRaises(ConnectionError):
             stash_utils.refresh_held_claims(now=later)
-        self.stash.update_scenes.side_effect = None
+        self.stash.call_GQL.side_effect = None
         self.assertEqual(stash_utils.refresh_held_claims(now=later), ["1"])
 
     def test_nothing_held_when_recovery_is_off_or_dry_run(self):

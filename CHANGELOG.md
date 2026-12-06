@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.2] - 2026-12-06
+
+### Fixed
+- **Markers lost the claim after a sprite or preview failure** - Tagging the media error released the scene before its markers were made, so another node could pick it up. The error tag is now applied after the markers
+- **Extra scene files ignored `excluded_paths`** - A scene with several files hashed all of them, including files under an excluded path. Those are now skipped
+- **Damaged files counted as GPU failures** - A file that fails in software as well (for example frames past its real end) is a file problem; only a GPU error whose file then hashes in software counts towards turning GPU decode off
+- **Claim refresh left a gap** - The heartbeat removed and re-added the "In Process" tag in two requests, so for a moment the scenes looked unclaimed. It is now one request
+- **`tools/phash_compare.py` recorded software results as GPU results** - Once GPU decode was switched off for the run, or fell back for one file, the GPU methods silently hashed in software. Each GPU method now starts fresh, and a fallback is recorded as an error
+- **Health-check test depended on the node's config** - It now sets the preview and marker settings it needs
+
+### Changed
+- README and `config.py.example`: `stale_claim_hours` must be the same on every node
+
 ## [1.5.1] - 2026-12-06
 
 ### Fixed

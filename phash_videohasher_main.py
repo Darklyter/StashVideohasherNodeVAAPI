@@ -629,7 +629,7 @@ Other useful options:
         formatter_class=argparse.RawDescriptionHelpFormatter
     )
 
-    parser.add_argument("--version", action="version", version="%(prog)s 1.5.1")
+    parser.add_argument("--version", action="version", version="%(prog)s 1.5.2")
 
     # Basic options
     basic = parser.add_argument_group('Basic Options')

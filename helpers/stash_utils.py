@@ -391,6 +391,24 @@ def _drop_claim(scene_id):
     with _held_claims_lock:
         _held_claims.pop(str(scene_id), None)
 
+_REFRESH_SCENES_MUTATION = """
+mutation RefreshClaims($remove: BulkSceneUpdateInput!, $add: BulkSceneUpdateInput!) {
+  remove: bulkSceneUpdate(input: $remove) { id }
+  add: bulkSceneUpdate(input: $add) { id }
+}"""
+
+def _reapply_hashing_tag(ids):
+    """
+    Remove and re-add the hashing tag in one request (GraphQL runs the two
+    mutations in order), so the claim's tag date moves forward without a
+    moment where the scenes look unclaimed to other nodes.
+    """
+    tag = [str(config.hashing_tag)]
+    stash.call_GQL(_REFRESH_SCENES_MUTATION, {
+        "remove": {"ids": ids, "tag_ids": {"ids": tag, "mode": "REMOVE"}},
+        "add": {"ids": ids, "tag_ids": {"ids": tag, "mode": "ADD"}},
+    })
+
 def refresh_held_claims(now=None):
     """Re-apply this process's claims that are due. Returns the refreshed scene ids."""
     interval = _claim_refresh_seconds()
@@ -401,8 +419,7 @@ def refresh_held_claims(now=None):
         due = [sid for sid, since in _held_claims.items() if now - since >= interval]
         if not due:
             return []
-        stash.update_scenes({"ids": due, "tag_ids": {"ids": config.hashing_tag, "mode": "REMOVE"}})
-        stash.update_scenes({"ids": due, "tag_ids": {"ids": config.hashing_tag, "mode": "ADD"}})
+        _reapply_hashing_tag(due)
         for sid in due:
             _held_claims[sid] = now
     return due

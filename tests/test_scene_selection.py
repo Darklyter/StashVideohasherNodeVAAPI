@@ -87,6 +87,15 @@ class TestMultiFileScenes(_SceneTest):
         self.assertEqual(self.updates, ["1"])
         self.assertEqual(self.tags, [config.hashing_error_tag])
 
+    def test_excluded_secondary_file_is_skipped(self):
+        skip = os.path.join(self.dir, "skip") + os.sep
+        with patch.object(config, "excluded_paths", [skip]):
+            out = scene_processor.process_scene(
+                self.scene(_file("1", self.paths[0]), _file("2", os.path.join(skip, "c.mp4"))))
+        self.assertTrue(out["success"])
+        self.assertEqual(self.updates, ["1"])
+        self.assertEqual(self.tags, [])
+
     def test_scene_is_processed_once_per_run(self):
         scene = self.scene(_file("1", self.paths[0]))
         scene_processor.process_scene(scene)
@@ -111,6 +120,23 @@ class TestMediaErrorTag(_SceneTest):
         self.assertFalse(out["success"])
         self.assertEqual(self.tags, [15700])
         markers.assert_called_once()
+
+    def test_media_error_is_tagged_after_the_markers(self):
+        # Tagging the error drops the claim, so it must wait for the markers
+        order = []
+        markers = MagicMock(side_effect=lambda sid: order.append("markers") or [])
+        scene_processor.tag_scene_error.side_effect = lambda sid, tag, msg=None: order.append(("tag", tag, msg))
+        with patch.object(config, "generate_sprite", True), \
+             patch.object(config, "generate_preview", True), \
+             patch.object(config, "generate_markers", True), \
+             patch.object(config, "sprite_path", self.dir), \
+             patch.object(config, "preview_path", self.dir), \
+             patch.object(config, "media_error_tag", 15700, create=True), \
+             patch.object(scene_processor, "VideoSpriteGenerator", side_effect=RuntimeError("bad frame")), \
+             patch.object(scene_processor, "PreviewVideoGenerator", side_effect=RuntimeError("bad clip")), \
+             patch("helpers.stash_utils.get_scene_markers_with_files", markers):
+            scene_processor.process_scene(self.scene(_file("1", self.paths[0])))
+        self.assertEqual(order, ["markers", ("tag", 15700, "sprite: bad frame; preview: bad clip")])
 
     def test_media_tag_falls_back_to_hashing_error_tag(self):
         with patch.object(config, "media_error_tag", None, create=True):
