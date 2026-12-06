@@ -61,7 +61,7 @@ python phash_videohasher_main.py                                   # work throug
 
 ## Setup
 
-All settings live in `config.py`, which you copy from `config.py.example`. Git doesn't track `config.py`, so pulling updates never overwrites it. If a setting is left out, its built-in default applies. These settings have no default, and the script won't start without them: `stash_host`, `hashing_tag`, `hashing_error_tag`, `cover_error_tag`, `sprite_path` and `preview_path`.
+All settings live in `config.py`, which you copy from `config.py.example`. The example is split into numbered sections, listed at its top: the settings you must fill in come first ([1]–[4]: connection, tags, path translations, generated folders, the same as steps 1–4 below), then [5] with the on/off switch for everything a run can make, [6] with the file filters, and the tuning options after that. Git doesn't track `config.py`, so pulling updates never overwrites it. If a setting is left out, its built-in default applies. These settings have no default, and the script won't start without them: `stash_host`, `hashing_tag`, `hashing_error_tag`, `cover_error_tag`, `sprite_path` and `preview_path`.
 
 ### 1. Connect to Stash
 
@@ -112,6 +112,8 @@ Only path **prefixes** are translated. To try several mounts for the same Stash 
 ```python
 excluded_paths = ["/mnt/archive/"]   # Stash paths (before translation), skipped in every mode
 ```
+
+To work on only part of the library instead, use `path_filter` (or `--path-filter` for one run): see [Everyday commands](#everyday-commands).
 
 ### 6. Run the health check
 
@@ -248,7 +250,10 @@ generate_image_thumbnails = True    # 640 px thumbnails for images larger than 6
 python phash_videohasher_main.py                          # normal run: scenes and images (see image_order)
 python phash_videohasher_main.py --images                 # images only
 python phash_videohasher_main.py --images --once --image-batch-size 5 --verbose   # a small test
+python phash_videohasher_main.py --images --path-filter "Dane Jones" --once --verbose   # test on one studio
 ```
+
+The node prints a line when it starts each gallery (with the zip or folder name and the number of image files) and one when it finishes it. With `--verbose` there is also a progress bar over the batch's images, showing the current gallery's count.
 
 **Normal runs** mix images with scenes according to `image_order` (or `--image-order`):
 
@@ -263,7 +268,7 @@ With `--once`, a run does one scene batch, plus one image batch in `alternate` m
 
 **How it works.**
 
-- **Finding work.** Stash can't filter images by "has no phash", so each node reads the library page by page in id order, starting at a random place. A page of 1,000 images takes about 0.2 s, so a full pass over a big library takes a few hours of queries.
+- **Finding work.** Stash can't filter images by "has no phash", so each node reads the library page by page in id order, starting at a random place. A page of 1,000 images takes about 0.2 s, so a full pass over a big library takes a few hours of queries. With `--path-filter`, the node instead lists the matching galleries (one query) and then searches images outside galleries by path.
 - **Galleries are the unit of work.** The node tags the gallery "In Process" (one write for all its images), reads its images straight out of the zip (or the folder) over the network, and stores the results in a few batched requests. Images that are in no gallery are done in small groups without a claim.
 - **Workers.** Hashing runs in worker processes: CPU cores − 1 by default, at most one per 1.5 GB of available memory (`image_workers` to set it). Images over 40 MP count as two or more workers while they run, so a gallery of 100 MP photos can't run the machine out of memory.
 - **Same results as Stash.** The phash follows Stash's decoder step for step. Checked against 231 images Stash hashed itself (0.7–108 MP): 230 identical, 1 off by 2 bits. Thumbnails go where Stash looks for them, `<generated>/thumbnails/<md5[0:2]>/<md5[2:4]>/<md5>_640.jpg`, at JPEG quality 70 with metadata stripped, like Stash's own. GIFs and animated WebPs get no thumbnail, as in Stash. Stash doesn't record which WebPs are animated, so each run reads an animated WebP's file again to find out (its phash is stored the first time).
@@ -272,7 +277,7 @@ With `--once`, a run does one scene batch, plus one image batch in `alternate` m
 `image_fast_decode = True` hashes JPEGs from a 1/8-size decode: about 25 times faster on large photos, but about 1 in 10 hashes then differ from Stash's by 2–4 bits. That's fine for finding duplicates, but those hashes aren't identical to Stash's.
 
 > [!NOTE]
-> A full pass reads every image once. On a library of tens of millions of images that is tens of terabytes, so the network link to your storage usually sets the pace, not the CPU. `image_paths` limits the work to part of the library.
+> A full pass reads every image once. On a library of tens of millions of images that is tens of terabytes, so the network link to your storage usually sets the pace, not the CPU. `path_filter` (any text in the path) or `image_paths` (path prefixes) limits the work to part of the library.
 
 ---
 
@@ -354,6 +359,18 @@ Every option, with its default, is in [`config.py.example`](config.py.example). 
 | `low_memory_mb` | `None` | Below this much free memory, ffmpeg jobs start one at a time, and below half of it each start pauses for up to 2 minutes. `None` = 10% of RAM (1–4 GB), `0` = off. Linux only |
 | `batch_sleep` | `5` | Seconds between batches (`--batch-sleep`) |
 | `stale_claim_hours` | `6` | Release "In Process" claims older than this at startup (0 = never) |
+
+</details>
+
+<details>
+<summary><b>Which files</b></summary>
+
+| Setting | Default | |
+|---|---|---|
+| `excluded_paths` | `[]` | Stash path prefixes skipped in every mode, videos and images |
+| `path_filter` | `None` | Only videos, galleries and images whose path contains this text, any case; a list for several (`--path-filter`) |
+| `filemask` | `None` | Only video files whose name matches a `*`/`?` pattern, any case; videos only (`--filemask`) |
+| `image_paths` | `[]` | Only images under these Stash path prefixes (`[]` = all) |
 
 </details>
 
