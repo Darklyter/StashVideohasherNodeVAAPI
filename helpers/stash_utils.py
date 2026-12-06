@@ -224,7 +224,10 @@ def reset_terminal():
 # Scene filters
 # ─────────────────────────────────────────────
 def _glob_to_regex(mask):
-    """Convert a filename glob (fnmatch style) to a regex Stash's path filter understands."""
+    """
+    Convert a filename glob (fnmatch style) to a regex Stash's path filter
+    understands. Case is ignored ((?i), which Go and Python both read).
+    """
     out = []
     for ch in mask:
         if ch == '*':
@@ -233,7 +236,7 @@ def _glob_to_regex(mask):
             out.append(r'[^/\\]')
         else:
             out.append(re.escape(ch))
-    return r'(^|[/\\])' + ''.join(out) + '$'
+    return r'(?i)(^|[/\\])' + ''.join(out) + '$'
 
 def pending_scene_filter():
     """

@@ -113,6 +113,13 @@ class TestFilemaskRegex(unittest.TestCase):
         self.assertTrue(rx.search("/a/b (1).mp4"))
         self.assertFalse(rx.search("/a/b.mp4.bak"))
 
+    def test_case_is_ignored(self):
+        import re
+        rx = re.compile(stash_utils._glob_to_regex("joonmali*.MP4"))
+        self.assertTrue(rx.search("/data/x/JoonMali 2024.mp4"))
+        with patch.object(config, "filemask", "*.MKV"):
+            self.assertTrue(stash_utils.matches_filemask("/a/b.mkv"))
+
     def test_filter_includes_exclusions_and_mask(self):
         with patch.object(config, "excluded_paths", ["/mnt/archive/"]), patch.object(config, "filemask", "A*"):
             f = stash_utils.pending_scene_filter()

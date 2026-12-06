@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `--status`, `--clear-error-tags` and `--clear-hashing-tags` cover galleries and images when image work is enabled
   - Images with transparency hash like Go (colour premultiplied by alpha) and their thumbnails are flattened onto black; 16-bit grayscale images are not clipped to white; MPO files are read as JPEGs, and APNG, MPO and multi-page TIFF get a thumbnail of their first frame
   - New scenes that arrive while images run are done before the next image batch, in both `image_order` modes
+- **`--filemask` ignores case** - `"joonmali*"` now matches `JoonMali 2024.mp4`, the same as `--path-filter`
 - **`config.py.example` reorganized** - Numbered sections with a contents list at the top: the required settings first (connection, tags, translations, generated folders), then one block of on/off switches for everything a run can make, then file filters, batches, claims, tools, hardware and per-feature options. Each setting's explanation sits above it, with the CLI flag that overrides it. Same settings and defaults as before
 - **`--path-filter TEXT`** (`path_filter`) - Only videos, galleries and images whose path contains the text, ignoring case; repeatable. Applies to every mode, including images and standalone markers. With images, matching galleries are listed first, then images outside galleries are searched by path (slow on a large library)
 - **`tools/image_phash_compare.py`** - Read-only check of the image phash, and thumbnail sizes, against what Stash generated

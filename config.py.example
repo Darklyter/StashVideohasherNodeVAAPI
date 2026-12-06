@@ -109,8 +109,8 @@ excluded_paths = []
 # Only videos, galleries and images whose path contains this text, in any case, e.g.
 # "Dane Jones"; a list for several. Used by every mode. CLI: --path-filter (repeatable)
 path_filter = None
-# Only video files whose name matches, e.g. "JoonMali*". Only * and ? are wildcards and
-# the whole file name must match. Videos only; turns image work off. CLI: --filemask
+# Only video files whose name matches, e.g. "JoonMali*", in any case. Only * and ? are
+# wildcards and the whole file name must match. Videos only; turns image work off. CLI: --filemask
 filemask = None
 # Only images under these Stash path prefixes, e.g. ["/data/galleries/"] ([] = all)
 image_paths = []

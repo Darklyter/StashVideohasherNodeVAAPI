@@ -195,7 +195,7 @@ python phash_videohasher_main.py                          # loop until no scene 
 python phash_videohasher_main.py --once --batch-size 25   # one batch, then exit (good for cron)
 python phash_videohasher_main.py --status                 # backlog, claims and error counts across all nodes
 python phash_videohasher_main.py --dry-run --verbose      # show what one batch would do, change nothing
-python phash_videohasher_main.py --filemask "JoonMali*"   # only files whose name matches (* and ? only)
+python phash_videohasher_main.py --filemask "JoonMali*"   # only files whose name matches (* and ? only, any case)
 python phash_videohasher_main.py --path-filter "Dane Jones"   # only paths containing this text (videos and images)
 ```
 
@@ -434,7 +434,7 @@ Basic options
   --dry-run                 Show what would happen; change nothing
   --verbose                 Progress bars and more detail
   --debug                   Also print ffmpeg commands and timings
-  --filemask PATTERN        Only files whose name matches (* and ? only); not used by --standalone-markers
+  --filemask PATTERN        Only files whose name matches (* and ? only, any case); not used by --standalone-markers
   --path-filter TEXT        Only videos, galleries and images whose path contains TEXT (any case); repeatable
   --version                 Print the version
 
