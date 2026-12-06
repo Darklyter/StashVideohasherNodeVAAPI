@@ -1,188 +1,259 @@
 # config.py.example
 # Copy this file to config.py and fill in your values.
+#
+# Sections (search for the number, e.g. "[5]"):
+#   [1]  Stash connection          required: stash_host (and the API key if Stash has one)
+#   [2]  Stash tags                required: the three tag ids
+#   [3]  Path translations         Stash paths → paths on this machine
+#   [4]  Generated folders         required: sprite_path, preview_path
+#   [5]  What to generate          on/off switches for sprites, previews, markers, images
+#   [6]  Which files               exclusions and filters (--path-filter, --filemask)
+#   [7]  Batches and workers       batch size, threads, memory, output detail
+#   [8]  Several nodes             in-process claims
+#   [9]  Tools and phash backend   videohashes binary, ffmpeg, ffprobe
+#   [10] Hardware acceleration     VAAPI, NVENC, CUDA
+#   [11] Sprite options
+#   [12] Preview options
+#   [13] Marker options
+#   [14] Image options             phash/thumbnail batches, workers, order
+#   [15] Error log
+#
+# Anything left out falls back to its default (helpers/config_defaults.py). Settings marked
+# "CLI:" can also be set for one run on the command line, which wins over this file.
 
 import platform
 import os
 
-# ─────────────────────────────────────────────
-# Platform Detection
-# ─────────────────────────────────────────────
 windows = platform.system() == "Windows"
 
-# ─────────────────────────────────────────────
-# Stash API Connection
-# ─────────────────────────────────────────────
-stash_scheme  = "http"    # Protocol: "http" or "https"
+
+# ══════════════════════════════════════════════════════════════════════════════
+# [1] Stash connection
+# ══════════════════════════════════════════════════════════════════════════════
+stash_scheme  = "http"        # "http" or "https"
 stash_host    = "127.0.0.1"
 stash_port    = 9999
-stash_api_key = None      # Set your API key here (Stash → Settings → Security → API Key)
+# Stash → Settings → Security → API Key (None when Stash has no login)
+stash_api_key = None
 
-# ─────────────────────────────────────────────
-# PHash Backend
-# ─────────────────────────────────────────────
-phash_backend  = "binary"    # "binary"   — use the peolic/videohashes binary (default, exact match)
-                             # "internal" — pure-Python implementation (no binary needed; needs numpy and
-                             #              scipy; can decode on the GPU; frames are taken the same way as
-                             #              the binary, and hashes matched Stash's on the files tested)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# [2] Stash tags
+# ══════════════════════════════════════════════════════════════════════════════
+# Create these tags in Stash and put their numeric ids here. The id is in the tag's
+# URL: /tags/12345/scenes → 12345. All nodes must use the same ids.
+
+# "In Process": a node is working on the scene (or gallery). Removed when done.
+hashing_tag       = 0
+# "Hashing Error": the phash failed, the file was not found, or an image phash failed
+hashing_error_tag = 0
+# "Cover Error": the cover image could not be made
+cover_error_tag   = 0
+# "Media Error": a sprite, preview or image thumbnail failed. None = use hashing_error_tag.
+# A separate tag keeps a scene with a good phash out of the phash error list.
+media_error_tag   = None
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# [3] Path translations
+# ══════════════════════════════════════════════════════════════════════════════
+# Map paths as Stash sees them ('orig', a prefix) to the same place on this machine
+# ('local'). One entry per mount point that differs. Only prefixes are translated.
+# Several entries with the same 'orig' are tried in order; the first whose file exists wins.
+translations = (
+    [
+        {'orig': '/mnt/storage/', 'local': 'S:/'},             # Windows example
+    ] if windows else [
+        {'orig': '/mnt/storage/', 'local': '/mnt/storage/'},   # Linux example
+    ]
+)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# [4] Generated folders
+# ══════════════════════════════════════════════════════════════════════════════
+# Stash's generated folders, as seen from this machine (Stash → Settings → System →
+# Application Paths → Generated). sprite_path and preview_path are the vtt/ and
+# screenshots/ folders themselves.
+sprite_path  = r"Y:/stash/generated/vtt"         if windows else "/mnt/stash/generated/vtt"
+preview_path = r"Y:/stash/generated/screenshots" if windows else "/mnt/stash/generated/screenshots"
+# The generated folder itself; marker media go to <marker_path>/markers/<oshash>/.
+# Optional: defaults to the folder above preview_path.
+marker_path  = r"Y:/stash/generated"             if windows else "/mnt/stash/generated"
+# Image thumbnails. Optional: defaults to thumbnails/ beside preview_path.
+# image_thumbnail_path = r"Y:/stash/generated/thumbnails" if windows else "/mnt/stash/generated/thumbnails"
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# [5] What to generate
+# ══════════════════════════════════════════════════════════════════════════════
+# Normal runs always make the phash and a missing cover for each scene. These add more.
+
+# Sprite sheet + VTT for the scrubber. CLI: --generate-sprite
+generate_sprite  = True
+# Preview video (see [12]). CLI: --generate-preview
+generate_preview = True
+# Marker media: MP4 / WebP / JPG per scene marker (see [13]). CLI: --generate-markers
+generate_markers = False
+# Image phashes, like Stash's Generate → "Image phashes" (see [14]). CLI: --generate-image-phash
+generate_image_phash      = False
+# Image thumbnails (640 px JPEG), like Stash's Generate → "Image thumbnails". CLI: --generate-image-thumbnails
+generate_image_thumbnails = False
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# [6] Which files
+# ══════════════════════════════════════════════════════════════════════════════
+# Stash path prefixes to leave alone (videos and images), e.g. ["/mnt/archive/"]
+excluded_paths = []
+# Only videos, galleries and images whose path contains this text, in any case, e.g.
+# "Dane Jones"; a list for several. Used by every mode. CLI: --path-filter (repeatable)
+path_filter = None
+# Only video files whose name matches, e.g. "JoonMali*". Only * and ? are wildcards and
+# the whole file name must match. Videos only; turns image work off. CLI: --filemask
+filemask = None
+# Only images under these Stash path prefixes, e.g. ["/data/galleries/"] ([] = all)
+image_paths = []
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# [7] Batches and workers
+# ══════════════════════════════════════════════════════════════════════════════
+# Scenes per batch; runs keep taking batches until none are left. CLI: --batch-size
+per_page    = 25
+# Seconds to wait between batches (0 = no delay). CLI: --batch-sleep
+batch_sleep = 5
+# Scenes processed at once. CLI: --max-workers
+max_workers = 4
+# Cap on ffmpeg processes running at once across all threads (0 = no cap). Each scene
+# thread starts up to max_workers ffmpeg jobs of its own, so the uncapped peak is
+# max_workers x max_workers.
+max_ffmpeg_procs = 0
+# Slow down when available memory drops below this many MB: processes then start one
+# at a time, and pause up to 2 minutes each below half of it. None = 10% of RAM
+# (1-4 GB); 0 = off. Linux only (reads /proc/meminfo).
+low_memory_mb = None
+
+# Run one batch, then exit. CLI: --once
+once    = False
+# Show what would happen; write nothing to Stash or disk. CLI: --dry-run
+dry_run = False
+# More detail and progress bars. CLI: --verbose
+verbose = False
+# Also step notes and ffmpeg commands. CLI: --debug
+debug   = False
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# [8] Several nodes
+# ══════════════════════════════════════════════════════════════════════════════
+# A node that is killed (power loss, kill -9, out of memory) leaves its scenes and
+# galleries tagged "In Process". Claims older than this many hours are released at
+# startup; 0 = never (use --clear-hashing-tags). Age is the item's last update in
+# Stash; a working node refreshes its own claims every stale_claim_hours / 4.
+# Use the same value on every node (0 on all of them, or the same number).
+stale_claim_hours = 6
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# [9] Tools and phash backend
+# ══════════════════════════════════════════════════════════════════════════════
+# "binary"   — the peolic/videohashes binary (default, exact match with Stash)
+# "internal" — pure Python (needs numpy and scipy; can decode on the GPU; takes frames
+#              the same way as the binary, and matched Stash's hashes on the files tested)
+phash_backend  = "binary"
 binary_windows = r".\bin\videohashes-windows.exe"
 binary_linux   = r"./bin/videohashes-linux"
 binary         = binary_windows if windows else binary_linux
 
-# ─────────────────────────────────────────────
-# External Tool Paths
-# ─────────────────────────────────────────────
 ffmpeg  = r"c:\path\to\ffmpeg.exe"  if windows else "/usr/bin/ffmpeg"
 ffprobe = r"c:\path\to\ffprobe.exe" if windows else "/usr/bin/ffprobe"
 
-# ─────────────────────────────────────────────
-# Output Paths
-# ─────────────────────────────────────────────
-# Stash's generated folders, as seen from this machine. sprite_path and preview_path are the
-# vtt/ and screenshots/ folders themselves; marker_path is the generated folder above them
-# (marker media go to <marker_path>/markers/<oshash>/). marker_path is optional and defaults
-# to the folder above preview_path.
-sprite_path  = r"Y:/stash/generated/vtt"         if windows else "/mnt/stash/generated/vtt"
-preview_path = r"Y:/stash/generated/screenshots" if windows else "/mnt/stash/generated/screenshots"
-marker_path  = r"Y:/stash/generated"             if windows else "/mnt/stash/generated"
 
-# ─────────────────────────────────────────────
-# Path Exclusions
-# ─────────────────────────────────────────────
-excluded_paths = [
-    # "/mnt/archive/",   # Add Stash file paths to exclude from processing
-]
+# ══════════════════════════════════════════════════════════════════════════════
+# [10] Hardware acceleration
+# ══════════════════════════════════════════════════════════════════════════════
+# VAAPI (Intel/AMD) when a device is found. CLI: --vaapi / --novaapi
+vaapi       = True
+# NVIDIA NVENC encoder. CLI: --nvenc
+nvenc       = False
+# Which encoder wins when both are available: "vaapi" or "nvenc". CLI: --hw-priority
+hw_priority = "vaapi"
+# Decode on the GPU too for previews and marker clips (VAAPI, or NVENC with CUDA decode
+# working). Codecs the GPU can't decode fall back to the CPU; rotated (phone) videos are
+# always decoded on the CPU.
+hw_decode   = True
+# NVIDIA decode for sprite frames, the internal phash backend, and previews/markers with
+# nvenc: None = follow nvenc, True = on, False = off. Ignored while VAAPI is in use.
+cuda_decode = None
+# NVIDIA GPU index for CUDA frame decode when there are several (None = first). NVENC
+# encodes and preview/marker decode use ffmpeg's default GPU.
+cuda_device = None
+# Internal phash backend with GPU decode: False = scale frames on the CPU (same pixels as
+# the binary), True = scale on the GPU (faster, hashes may differ by a few bits)
+phash_gpu_scale = False
+# Set at runtime by --vaapi / --novaapi (leave as None)
+vaapi_override  = None
 
-# ─────────────────────────────────────────────
-# Stash Tag IDs
-# ─────────────────────────────────────────────
-# Create these tags in Stash and paste their numeric IDs here.
-# Find the ID in the URL when viewing a tag: /tags/12345/scenes → ID is 12345
-hashing_tag       = 0  # "In Process"    — scenes actively being worked on
-hashing_error_tag = 0  # "Hashing Error" — phash generation failed
-cover_error_tag   = 0  # "Cover Error"   — cover image extraction failed
-media_error_tag   = None  # "Media Error" — sprite or preview generation failed (None = use hashing_error_tag).
-                          # A separate tag keeps a scene with a good phash out of the phash error list.
 
-# A node that is killed (power loss, kill -9, OOM) leaves its scenes tagged "In Process".
-# Claims older than this many hours are released at startup; 0 = never (use --clear-hashing-tags).
-# Stale-ness is judged by the scene's last update in Stash; a working node refreshes its own claims
-# every stale_claim_hours / 4. Use the same value on every node (0 on all of them, or the same number).
-stale_claim_hours = 6
+# ══════════════════════════════════════════════════════════════════════════════
+# [11] Sprite options
+# ══════════════════════════════════════════════════════════════════════════════
+# Long videos only (frames more than 10 s apart): grab each sprite frame from the next
+# keyframe instead of decoding up to the exact time. Much faster on software decode; a
+# tile can be up to one keyframe interval late. No effect with CUDA decode; with VAAPI,
+# frames are then grabbed one ffmpeg process each.
+sprite_fast_seek = False
 
-# ─────────────────────────────────────────────
-# Path Translations
-# ─────────────────────────────────────────────
-# Map paths as Stash sees them to paths on this machine.
-# Add one entry per mount point that differs between Stash and this node.
-# 'orig' is the path prefix in Stash; 'local' is the equivalent path here.
-# Only prefixes are translated. Several entries with the same 'orig' are tried in order;
-# the first whose file exists wins.
-translations = (
-    [
-        {'orig': '/mnt/storage/', 'local': 'S:/'},  # Windows example
-    ] if windows else [
-        {'orig': '/mnt/storage/', 'local': '/mnt/storage/'},  # Linux example
-    ]
-)
 
-# ─────────────────────────────────────────────
-# Processing Settings
-# ─────────────────────────────────────────────
-per_page    = 25     # --batch-size:   Number of scenes per batch (runs keep taking batches unless --once)
-max_workers = 4      # --max-workers:  Number of threads for parallel processing
-max_ffmpeg_procs = 0 # Cap on ffmpeg processes running at once across all threads (0 = no cap).
-                     # Each scene thread starts up to max_workers ffmpeg jobs of its own, so the
-                     # uncapped peak is max_workers x max_workers.
-low_memory_mb = None # Slow down when available memory drops below this many MB: processes then start one at a
-                     # time, and pause up to 2 minutes each below half of it. None = 10% of RAM (1-4 GB); 0 = off.
-                     # Linux only (reads /proc/meminfo).
-batch_sleep = 5      # --batch-sleep:  Seconds to wait between batches (0 = no delay)
-dry_run     = False  # --dry-run:      Simulate processing without writing changes
-once        = False  # --once:         Run one batch then exit
-verbose     = False  # --verbose:      Display additional info including progress bars
-debug       = False  # --debug:        Enable debug output including step notifications and ffmpeg commands
-filemask    = None   # --filemask:     Only files whose name matches (e.g. 'JoonMali*'). Only * and ? are
-                     #                 wildcards and the whole file name must match. Not used by marker mode.
-path_filter = None   # --path-filter:  Only videos, galleries and images whose path contains this text, in
-                     #                 any case, e.g. "Dane Jones"; a list for several. Used by every mode.
+# ══════════════════════════════════════════════════════════════════════════════
+# [12] Preview options
+# ══════════════════════════════════════════════════════════════════════════════
+preview_clips        = 15     # clips sampled from the video
+preview_clip_length  = 1      # seconds per clip
+preview_skip_seconds = 15     # skip this much of the start before sampling
+preview_audio        = False  # keep the audio track
 
-# ─────────────────────────────────────────────
-# Hardware Acceleration
-# ─────────────────────────────────────────────
-vaapi          = True    # Enable VAAPI hardware acceleration if detected (Intel/AMD GPUs)
-nvenc          = False   # Enable NVIDIA NVENC hardware encoder (NVIDIA GPUs)
-cuda_device    = None    # NVIDIA GPU index for CUDA frame decode (sprite frames, internal phash) when there are
-                         # several (None = first). NVENC encodes and preview/marker decode use ffmpeg's default GPU.
-phash_gpu_scale = False  # Internal phash backend with GPU decode: False = scale frames on the CPU (same pixels as
-                         # the videohashes binary), True = scale on the GPU (faster, hashes may differ by a few bits)
-hw_decode      = True    # Decode on the GPU too for previews and marker clips (VAAPI, or NVENC with CUDA decode
-                         # working). Falls back to CPU decode for codecs the GPU cannot decode; rotated (phone)
-                         # videos are always decoded on the CPU.
-cuda_decode    = None    # NVIDIA decode: sprite frames, internal phash backend, and previews/markers with nvenc:
-                         # None = follow nvenc, True = on, False = off. Ignored while VAAPI is in use.
-hw_priority    = "vaapi" # Which encoder takes precedence when both are available: "vaapi" or "nvenc"
-vaapi_override = None    # Set by --vaapi / --novaapi CLI flags at runtime (do not change here)
 
-# ─────────────────────────────────────────────
-# Sprite Generation
-# ─────────────────────────────────────────────
-generate_sprite = True  # --generate-sprite: Enable sprite image generation
-sprite_fast_seek = False # Long videos only (frames more than 10 s apart): grab each sprite frame from the
-                         # next keyframe instead of decoding up to the exact time. Much faster on
-                         # software decode; a tile can be up to one keyframe interval late. No effect with
-                         # CUDA decode; with VAAPI, frames are then grabbed one ffmpeg process each.
+# ══════════════════════════════════════════════════════════════════════════════
+# [13] Marker options
+# ══════════════════════════════════════════════════════════════════════════════
+# Scenes per batch in --standalone-markers (all their markers are always included)
+marker_batch_size = 50
 
-# ─────────────────────────────────────────────
-# Preview Video Generation
-# ─────────────────────────────────────────────
-generate_preview      = True   # --generate-preview: Enable preview video generation
-preview_audio         = False  # Include audio track in preview video
-preview_clips         = 15     # Number of clips to sample from the video
-preview_clip_length   = 1      # Duration of each clip in seconds
-preview_skip_seconds  = 15     # Skip this many seconds from the start before sampling
+marker_preview_enabled    = True   # MP4 clip
+marker_thumbnail_enabled  = True   # animated WebP
+marker_screenshot_enabled = True   # JPG
 
-# ─────────────────────────────────────────────
-# Marker Generation
-# ─────────────────────────────────────────────
-generate_markers      = False  # --generate-markers: Enable marker media generation during scene processing
-marker_batch_size     = 50     # Number of scenes per batch in standalone marker mode — all eligible markers per scene are always included (--standalone-markers)
+marker_preview_duration   = 20     # MP4 clip length, seconds
+marker_thumbnail_duration = 5      # WebP length, seconds
+marker_thumbnail_fps      = 12     # WebP frame rate
 
-# Media type toggles (all enabled by default)
-marker_preview_enabled    = True   # Generate MP4 previews
-marker_thumbnail_enabled  = True   # Generate WebP thumbnails
-marker_screenshot_enabled = True   # Generate JPG screenshots
 
-# Media generation parameters
-marker_preview_duration   = 20     # MP4 clip duration in seconds
-marker_thumbnail_duration = 5      # WebP animation duration in seconds
-marker_thumbnail_fps      = 12     # WebP animation frame rate
+# ══════════════════════════════════════════════════════════════════════════════
+# [14] Image options
+# ══════════════════════════════════════════════════════════════════════════════
+# Turned on in [5]; filtered by [6]. Work is claimed per gallery (the hashing tag goes on
+# the gallery); a failed image gets hashing_error_tag (phash) or media_error_tag
+# (thumbnail). Images inside zip galleries are read straight out of the zip; nothing is
+# extracted. --images runs image work only.
 
-# ─────────────────────────────────────────────
-# Image Phash and Thumbnails
-# ─────────────────────────────────────────────
-# The same work as Stash's Tasks → Generate → "Image phashes" / "Image thumbnails", spread over
-# the nodes. Normal runs include it when enabled (see image_order); --images runs images only.
-# Work is claimed per gallery (the hashing tag goes on the gallery); a failed image gets
-# hashing_error_tag (phash) or media_error_tag (thumbnail). Images inside zip galleries are
-# read straight out of the zip; nothing is extracted to disk.
-generate_image_phash      = False  # --generate-image-phash: phash for images that have none
-generate_image_thumbnails = False  # --generate-image-thumbnails: 640 px JPEG thumbnails, as Stash makes them
-image_order      = "alternate"     # --image-order: how a normal run mixes images with scenes:
-                                   #   "alternate" — one image batch after every scene batch
-                                   #   "after"     — image batches only once no scenes are left
-image_paths      = []              # Only images under these Stash path prefixes, e.g. ['/data/galleries/'] ([] = all).
-                                   # excluded_paths and path_filter apply to images too. --filemask does not (scenes only).
-image_batch_size = 20              # --image-batch-size: galleries per image batch
-image_workers    = None            # --image-workers: worker processes; None = CPU cores - 1, at most one per 1.5 GB
-                                   # of available memory. Images over 40 MP count as 2+ workers while they run.
-image_fast_decode = False          # JPEG phash from a 1/8-size decode: ~25x faster on large images, but about 1 in 10
-                                   # hashes then differ from Stash's by 2-4 bits (fine for duplicate search, not exact)
-# Stash's generated thumbnails folder, as seen from this machine. Optional: defaults to the
-# thumbnails/ folder beside preview_path (<generated>/thumbnails).
-# image_thumbnail_path = r"Y:/stash/generated/thumbnails" if windows else "/mnt/stash/generated/thumbnails"
+# How a normal run mixes images with scenes. CLI: --image-order
+#   "alternate" — one image batch after every scene batch
+#   "after"     — image batches only once no scenes are left
+image_order      = "alternate"
+# Galleries per image batch. CLI: --image-batch-size
+image_batch_size = 20
+# Worker processes; None = CPU cores - 1, at most one per 1.5 GB of available memory.
+# Images over 40 MP count as 2+ workers while they run. CLI: --image-workers
+image_workers    = None
+# JPEG phash from a 1/8-size decode: ~25x faster on large images, but about 1 in 10
+# hashes then differ from Stash's by 2-4 bits (fine for duplicate search, not exact)
+image_fast_decode = False
 
-# ─────────────────────────────────────────────
-# Error Logging
-# ─────────────────────────────────────────────
-error_log_path   = "error_log.txt"  # Path for the error log file
-error_log_max_mb = 10               # Rotate error log when it exceeds this size in MB (0 = no rotation)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# [15] Error log
+# ══════════════════════════════════════════════════════════════════════════════
+error_log_path   = "error_log.txt"   # every failure, with the error
+error_log_max_mb = 10                # rotate to .1 past this size (0 = never)
