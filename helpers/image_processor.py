@@ -75,7 +75,7 @@ class _Unit:
     def __init__(self, kind, key, jobs):
         self.kind, self.key, self.jobs = kind, key, jobs
         self.results = []
-        self.started = time.monotonic()
+        self.started = None          # set when its first image goes to a worker
         self.finished = False
 
     @property
@@ -88,6 +88,14 @@ class _Unit:
         name = os.path.basename(self.key.rstrip("/\\")) or self.key
         return f"Loose images in {name}"
 
+    def where(self):
+        """The gallery's zip or folder name, from its first image."""
+        if not self.jobs:
+            return ""
+        job = self.jobs[0]
+        place = job.get("zip_stash_path") or os.path.dirname(job["stash_path"])
+        return os.path.basename(place.rstrip("/\\")) or place
+
 
 class ImageWork:
     """Image batches for one run; used by --images and by normal runs (image_order)."""
@@ -97,6 +105,7 @@ class ImageWork:
         self.thumb_root = config.image_thumbnail_path if config.generate_image_thumbnails else None
         self.units = None
         self.exhausted = False
+        self._bar = None             # tqdm progress bar while a batch runs with --verbose
         self._executor = None
         self._executor_factory = executor_factory
         self._stale_checked = False
@@ -194,10 +203,18 @@ class ImageWork:
         pending = deque((unit, job) for unit in units for job in unit.jobs)
         running = {}
         in_use = 0
+        if config.verbose:
+            from tqdm import tqdm
+            self._bar = tqdm(total=total, desc="🖼️ Images", unit="img", dynamic_ncols=True, leave=True)
         try:
             while (pending or running) and not shutdown_event.is_set():
                 while pending and (not running or in_use + self._slots(pending[0][1]) <= self.capacity):
                     unit, job = pending.popleft()
+                    if unit.started is None:
+                        unit.started = time.monotonic()
+                        self._say(f"[{_now()}] ▶️ {unit.label()}"
+                                  + (f" ({unit.where()})" if unit.kind == "gallery" else "")
+                                  + f": {len(unit.jobs)} image file(s)")
                     try:
                         future = self._pool().submit(image_hash.process_image, job_payload(job))
                     except BrokenProcessPool:
@@ -210,6 +227,9 @@ class ImageWork:
                     unit, job = running.pop(future)
                     in_use -= self._slots(job)
                     unit.results.append(self._result(future, job))
+                    if self._bar is not None:
+                        self._bar.update(1)
+                        self._bar.set_postfix_str(f"{unit.label()} {len(unit.results)}/{len(unit.jobs)}")
                     if unit.remaining == 0:
                         self._finish(unit)
         finally:
@@ -222,7 +242,17 @@ class ImageWork:
             for unit in units:
                 if not unit.finished:
                     self._finish(unit)
+            if self._bar is not None:
+                self._bar.close()
+                self._bar = None
             print(image_stats.get_summary())
+
+    def _say(self, message):
+        """Print without breaking the progress bar (--verbose)."""
+        if self._bar is not None:
+            self._bar.write(message)
+        else:
+            print(message)
 
     def _slots(self, job):
         return min(self.capacity, 1 + job["pixels"] // BIG_IMAGE_PIXELS)
@@ -276,15 +306,15 @@ class ImageWork:
             stored = False
         except Exception as e:
             stored = False
-            print(f"[{_now()}] ❌ {unit.label()}: could not store {len(phashes)} phash(es): {e}")
+            self._say(f"[{_now()}] ❌ {unit.label()}: could not store {len(phashes)} phash(es): {e}")
         tag_images_error(failures)
         if unit.kind == "gallery":
             release_gallery(unit.key)
         for image_id, _, message in failures:
-            print(f"[{_now()}] ❌ Image {image_id}: {message}")
-        elapsed = time.monotonic() - unit.started
+            self._say(f"[{_now()}] ❌ Image {image_id}: {message}")
+        elapsed = time.monotonic() - unit.started if unit.started is not None else 0.0
         not_done = unit.remaining
-        print(f"[{_now()}] 🖼️ {unit.label()}: {len(phashes) if stored else 0} phash(es), {thumbs} thumbnail(s)"
+        self._say(f"[{_now()}] ✅ {unit.label()}: {len(phashes) if stored else 0} phash(es), {thumbs} thumbnail(s)"
               + (f", {failed} failed" if failed else "")
               + (f", {not_done} not started" if not_done else "")
               + f" in {elapsed:.1f}s")

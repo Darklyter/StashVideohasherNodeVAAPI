@@ -449,7 +449,9 @@ class TestImageWork(unittest.TestCase):
         self.images = [_image(1, self.zip_stash + "/001.jpg", md5="aa" * 16, galleries=[7], zip_path=self.zip_stash),
                        _image(2, self.zip_stash + "/002.jpg", md5="bb" * 16, galleries=[7], zip_path=self.zip_stash)]
 
-    def _run(self, executor_factory):
+    def _run(self, executor_factory, verbose=False):
+        import contextlib
+        self.out = io.StringIO()
         work = image_processor.ImageWork(executor_factory=executor_factory)
         with patch.object(image_discovery, "max_image_id", return_value=2), \
              patch.object(image_discovery, "_find_images",
@@ -458,7 +460,9 @@ class TestImageWork(unittest.TestCase):
              patch.object(image_processor, "release_gallery") as release, \
              patch.object(image_processor, "set_phashes") as stored, \
              patch.object(image_processor, "tag_images_error") as tagged, \
-             patch("builtins.print"):
+             patch.object(config, "verbose", verbose), \
+             patch("builtins.print", side_effect=lambda *a, **k: self.out.write(" ".join(map(str, a)) + "\n")), \
+             contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(io.StringIO()):
             with patch("random.randint", return_value=1):
                 self.assertTrue(work.run_batch())
             self.assertFalse(work.run_batch())          # one pass: nothing left
@@ -476,6 +480,14 @@ class TestImageWork(unittest.TestCase):
         thumb = image_hash.thumbnail_path(config.image_thumbnail_path, "aa" * 16)
         self.assertEqual(Image.open(thumb).size, (640, 512))
         self.assertGreaterEqual(image_stats.run_failed, 1)
+        self.assertIn("▶️ Gallery 7 (set.zip): 2 image file(s)", self.out.getvalue())
+        self.assertIn("✅ Gallery 7:", self.out.getvalue())
+
+    def test_verbose_shows_a_progress_bar_and_keeps_the_gallery_lines(self):
+        with patch("tqdm.tqdm.update", autospec=True, side_effect=lambda bar, n=1: setattr(bar, "n", bar.n + n)) as update:
+            self._run(lambda n: ThreadPoolExecutor(n), verbose=True)
+        self.assertEqual(update.call_count, 2)                  # one tick per image file
+        self.assertIn("▶️ Gallery 7 (set.zip)", self.out.getvalue())
 
     def test_real_worker_processes(self):
         # the spawn pool really runs image_hash.process_image in child processes
