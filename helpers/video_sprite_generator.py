@@ -38,7 +38,9 @@ class VideoSpriteGenerator:
         self.gpu_scale = True
 
     def get_video_duration(self):
-        return ffmpeg_utils.probe_duration(self.video_path)
+        # The video stream's own length: an audio track that runs past the
+        # picture would otherwise put the last frames after the end of the video
+        return ffmpeg_utils.probe_video_duration(self.video_path)
 
     def _frame_command(self, timestamp, output_file, hw_decode):
         if hw_decode == 'vaapi' and not self.gpu_scale:
@@ -107,7 +109,7 @@ class VideoSpriteGenerator:
                 ffmpeg_utils.cuda_extract_frames(
                     self.video_path, [(ts, path) for _, ts, path in frames], self.max_width,
                     gpu_scale=self.gpu_scale)
-                return interval, frames
+                return interval, self._fill_missing(frames)
             except Exception:
                 # Codec the GPU cannot decode, or out of GPU memory — use software
                 self.hw_decode = None
@@ -122,7 +124,28 @@ class VideoSpriteGenerator:
         finally:
             # On the first failure (or shutdown) drop the frames not yet started
             executor.shutdown(wait=True, cancel_futures=True)
-        return interval, frames
+        return interval, self._fill_missing(frames)
+
+    @staticmethod
+    def _fill_missing(frames):
+        """
+        ffmpeg exits 0 without writing a frame when a timestamp falls after the
+        last decodable frame (very short clips, or the end of some files). Use the
+        nearest earlier frame (or the first one found) instead of failing the
+        whole sprite. Raises when no frame was extracted at all.
+        """
+        def ok(path):
+            return os.path.exists(path) and os.path.getsize(path) > 0
+        present = [path for _, _, path in frames if ok(path)]
+        if not present:
+            raise RuntimeError("No sprite frames could be extracted")
+        previous = present[0]
+        for _, _, path in frames:
+            if ok(path):
+                previous = path
+            else:
+                shutil.copyfile(previous, path)
+        return frames
 
     def format_time(self, seconds):
         millisec = int((seconds % 1) * 1000)

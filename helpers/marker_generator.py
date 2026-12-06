@@ -82,8 +82,12 @@ class MarkerGenerator:
                      '-i', self.video_path] +
                     output_opts + ['-an', '-loglevel', 'error', output])
 
-        # Decode on the GPU as well when possible; CPU decode if that fails
+        # Decode on the GPU as well when possible; CPU decode if that fails.
+        # Not for videos with a rotation flag (phones): GPU frames skip ffmpeg's
+        # autorotation, so the clip would come out sideways.
         hw_args = ffmpeg_utils.h264_hw_decode_args(use_vaapi, self.vaapi_device, width=640)
+        if hw_args and ffmpeg_utils.probe_rotation(self.video_path):
+            hw_args = None
         if hw_args:
             try:
                 with ffmpeg_utils.atomic_output(self.mp4_path) as tmp_output:

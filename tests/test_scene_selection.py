@@ -157,9 +157,11 @@ class TestErrorScenesAndFilters(unittest.TestCase):
         def scene(sid, path, tags=()):
             return {"id": sid, "tags": [{"id": t} for t in tags],
                     "files": [{"path": path, "fingerprints": [{"type": "oshash", "value": "h" + sid}]}]}
+        library = [scene("1", "/v/a.mp4"), scene("2", "/v/b.mp4", [15700]),
+                   scene("3", "/v/c.mp4"), scene("4", "/v/d.mkv")]
         fake = MagicMock()
-        fake.find_scenes.return_value = [scene("1", "/v/a.mp4"), scene("2", "/v/b.mp4", [15700]),
-                                         scene("3", "/v/c.mp4"), scene("4", "/v/d.mkv")]
+        fake.find_scenes.side_effect = lambda f, filter, fragment, get_count=False: \
+            (len(library), []) if get_count else library
         stash_utils.mark_failed_this_run("3")
         with patch.object(stash_utils, "stash", fake), patch.object(config, "filemask", "*.mp4"), \
              patch.object(config, "media_error_tag", 15700, create=True):

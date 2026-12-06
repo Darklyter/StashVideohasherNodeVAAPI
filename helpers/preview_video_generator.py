@@ -29,12 +29,18 @@ class PreviewVideoGenerator:
         self.scene_name = scene_name
         self.use_vaapi = use_vaapi
         self.vaapi_device = vaapi_device
-        # Decode on the GPU as well until a clip of this video fails that way
+        # Decode on the GPU as well until a clip of this video fails that way.
+        # Not for videos with a rotation flag (phones): GPU frames skip ffmpeg's
+        # autorotation, so their clips would come out sideways.
         self.hw_decode = ffmpeg_utils.h264_hw_decode_args(
             bool(use_vaapi) and bool(vaapi_device), vaapi_device) is not None
+        if self.hw_decode and ffmpeg_utils.probe_rotation(self.filename):
+            self.hw_decode = False
 
     def get_video_duration(self):
-        return ffmpeg_utils.probe_duration(self.filename)
+        # The video stream's own length: clips planned past the end of the picture
+        # (audio running longer) would contain no video
+        return ffmpeg_utils.probe_video_duration(self.filename)
 
     def clean_previous_clips(self):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
@@ -78,12 +84,21 @@ class PreviewVideoGenerator:
         plan = self.plan_clips(self.get_video_duration())
         errors = []
 
+        def checked(clip_file):
+            # A clip without video frames (start past the end of the picture)
+            # would break the stream-copy concat; leave it out
+            if os.path.exists(clip_file) and ffmpeg_utils.has_video_frames(clip_file):
+                return clip_file
+            if os.path.exists(clip_file):
+                os.unlink(clip_file)
+            return None
+
         def extract_clip(i, start_time, length):
             clip_file = os.path.join(self.temp_dir, f"clip_{i:03d}.mp4")
             if self.hw_decode:
                 try:
                     ffmpeg_utils.run(self._clip_command(start_time, length, clip_file, hw_decode=True), timeout=300)
-                    return clip_file if os.path.exists(clip_file) else None
+                    return checked(clip_file)
                 except Exception:
                     # The GPU cannot decode this video — CPU decode for the rest of it
                     self.hw_decode = False
@@ -96,7 +111,7 @@ class PreviewVideoGenerator:
                 errors.append(detail)
                 print(f"❌ Failed to generate clip {i} for scene {self.scene_id} — {self.scene_name}: {detail}")
                 return None
-            return clip_file if os.path.exists(clip_file) else None
+            return checked(clip_file)
 
         clips = []
         executor = ThreadPoolExecutor(max_workers=config.max_workers)

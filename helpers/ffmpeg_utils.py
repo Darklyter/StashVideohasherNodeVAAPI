@@ -286,6 +286,66 @@ def probe_duration(video_path, timeout=60):
         raise RuntimeError(f"Could not determine duration for {video_path}: {stderr}")
 
 
+def _parse_seconds(value):
+    """ffprobe duration ('12.5', 'N/A') or Matroska DURATION tag ('00:01:02.500000000')."""
+    value = (value or '').strip()
+    if not value or value == 'N/A':
+        return None
+    try:
+        if ':' in value:
+            h, m, s = value.split(':')
+            return int(h) * 3600 + int(m) * 60 + float(s)
+        return float(value)
+    except ValueError:
+        return None
+
+
+def probe_video_duration(video_path, timeout=60):
+    """
+    Duration of the first video stream in seconds. The container duration can be
+    longer (an audio track that runs past the picture), and frames or clips taken
+    past the end of the video come out empty. Falls back to the container
+    duration when the stream has none (e.g. some MKVs). Raises RuntimeError if
+    neither is known.
+    """
+    try:
+        container = probe_duration(video_path, timeout=timeout)
+    except RuntimeError as e:
+        container, container_error = None, e
+    try:
+        result = run(
+            [config.ffprobe, '-v', 'error', '-select_streams', 'v:0',
+             '-show_entries', 'stream=duration:stream_tags=DURATION',
+             '-of', 'default=noprint_wrappers=1:nokey=1', video_path],
+            timeout=timeout, check=False,
+        )
+        lines = result.stdout.decode('utf-8', errors='replace').splitlines()
+    except subprocess.TimeoutExpired:
+        lines = []
+    for line in lines:
+        stream = _parse_seconds(line)
+        if stream and stream > 0:
+            return min(stream, container) if container and container > 0 else stream
+    if container is None:
+        raise container_error
+    return container
+
+
+def has_video_frames(path, timeout=60):
+    """True when `path` has a video stream with at least one packet."""
+    try:
+        result = run(
+            [config.ffprobe, '-v', 'error', '-select_streams', 'v:0', '-count_packets',
+             '-show_entries', 'stream=nb_read_packets', '-of', 'csv=p=0', path],
+            timeout=timeout, check=False,
+        )
+        return int(result.stdout.decode('utf-8', errors='replace').strip().split(',')[0] or 0) > 0
+    except ShutdownRequested:
+        raise
+    except Exception:
+        return False
+
+
 # ─────────────────────────────────────────────
 # Encoder selection
 # ─────────────────────────────────────────────

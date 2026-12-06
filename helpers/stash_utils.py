@@ -1,6 +1,7 @@
 # stash_utils.py
 
 import os
+import random
 import re
 import threading
 from datetime import datetime
@@ -292,16 +293,18 @@ def iter_scenes_with_files(page_size=100):
     skips scenes that already failed in this run.
     """
     skip_tags = {str(config.hashing_error_tag), str(media_error_tag())}
-    page = 1
-    while True:
+    # Start at a random page and wrap around, so nodes started together do not
+    # work through the library in the same order
+    count, _ = stash.find_scenes(f={}, filter={"per_page": 1}, fragment="id", get_count=True)
+    pages = max(1, -(-count // page_size))
+    start = random.randint(1, pages)
+    for page in list(range(start, pages + 1)) + list(range(1, start)):
         scenes = stash.find_scenes(
             f={},
             filter={"per_page": page_size, "page": page, "sort": "id", "direction": "ASC"},
             fragment="id title tags { id } files { id path fingerprints { type value } duration }"
         )
-        if not scenes:
-            return
-        for scene in scenes:
+        for scene in scenes or []:
             if any(str(t.get('id')) in skip_tags for t in scene.get('tags') or []):
                 continue
             if failed_this_run(scene['id']):
@@ -321,9 +324,6 @@ def iter_scenes_with_files(page_size=100):
             if not oshash or not video_path or is_excluded(video_path) or not matches_filemask(video_path):
                 continue
             yield scene, video_path, oshash, duration
-        if len(scenes) < page_size:
-            return
-        page += 1
 
 
 # ─────────────────────────────────────────────
@@ -357,6 +357,42 @@ def claim_scene(scene_id):
         print(f"[DRY RUN] Would claim scene {scene_id}")
         return
     stash.update_scenes({"ids": [scene_id], "tag_ids": {"ids": config.hashing_tag, "mode": "ADD"}})
+
+# Claims taken by the standalone modes. Several workers of this process can work
+# on one scene at once (its markers), so claims are counted: the first worker
+# claims the scene in Stash, the last one releases it.
+_work_claims = {}
+_work_claims_lock = threading.Lock()
+
+def claim_for_work(scene_id):
+    """
+    Claim a scene for standalone work. Returns False when another node holds it.
+    The lock also covers the Stash calls, so two workers of this process never
+    race each other.
+    """
+    key = str(scene_id)
+    with _work_claims_lock:
+        if key in _work_claims:
+            _work_claims[key] += 1
+            return True
+        if is_scene_claimed(scene_id):
+            return False
+        claim_scene(scene_id)
+        _work_claims[key] = 1
+        return True
+
+def release_work(scene_id):
+    """Undo claim_for_work. Never raises: a failed release must not hide the work's result."""
+    key = str(scene_id)
+    with _work_claims_lock:
+        _work_claims[key] = _work_claims.get(key, 1) - 1
+        if _work_claims[key] > 0:
+            return
+        del _work_claims[key]
+        try:
+            release_scene(scene_id)
+        except Exception as e:
+            print(f"⚠️ Could not release scene {scene_id}: {e} (stale claims are recovered automatically)")
 
 def release_scene(scene_id):
     if config.dry_run:

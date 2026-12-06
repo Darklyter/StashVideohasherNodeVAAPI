@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import random
 import signal
 import sys
 from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
@@ -16,7 +17,7 @@ from helpers.scene_processor import process_scene
 from helpers.stash_utils import (
     get_total_scene_count, get_error_scenes, clear_error_tags, get_hashing_scenes,
     clear_hashing_tags, reset_terminal, log_scene_failure, log_marker_failure, tag_scene_error,
-    media_error_tag, check_tags
+    media_error_tag, check_tags, claim_for_work, release_work
 )
 from helpers.health_check import run_health_check
 from helpers.statistics import batch_stats
@@ -97,6 +98,17 @@ def signal_handler(signum, frame):
         os._exit(130)
 
 
+def _claim_or_skip(scene_id):
+    """Claim a scene for standalone work; False when another node is working on it."""
+    try:
+        if claim_for_work(scene_id):
+            return True
+        print(f"[{_now()}] ⏭️ Scene {scene_id} is already being processed by another node. Skipping.")
+    except Exception as e:
+        print(f"[{_now()}] ⚠️ Could not claim scene {scene_id}: {e}. Skipping it for now.")
+    return False
+
+
 def process_sprite(scene_data, index, total, vaapi_supported, vaapi_device):
     """Process a single sprite for standalone mode."""
     import time
@@ -116,6 +128,12 @@ def process_sprite(scene_data, index, total, vaapi_supported, vaapi_device):
         print(f"[DRY RUN] Would generate sprite for scene {scene_id} → {sprite_file}")
         return {'success': True, 'elapsed_time': 0, 'scene_id': scene_id}
 
+    # Another node may have made it since the scan, or be making it now
+    if os.path.exists(sprite_file) and os.path.exists(vtt_file):
+        return {'skipped': True, 'scene_id': scene_id}
+    if not _claim_or_skip(scene_id):
+        return {'skipped': True, 'scene_id': scene_id}
+
     try:
         VideoSpriteGenerator(
             scene_data['video_path'], sprite_file, vtt_file, oshash,
@@ -128,6 +146,8 @@ def process_sprite(scene_data, index, total, vaapi_supported, vaapi_device):
         log_scene_failure(scene_id, scene_title, "sprite generation", e)
         tag_scene_error(scene_id, media_error_tag(), f"sprite generation: {e}")
         return {'success': False, 'elapsed_time': time.time() - start_time, 'scene_id': scene_id}
+    finally:
+        release_work(scene_id)
 
 
 def process_preview(scene_data, index, total, vaapi_supported, vaapi_device):
@@ -148,6 +168,11 @@ def process_preview(scene_data, index, total, vaapi_supported, vaapi_device):
         print(f"[DRY RUN] Would generate preview for scene {scene_id} → {preview_file}")
         return {'success': True, 'elapsed_time': 0, 'scene_id': scene_id}
 
+    if os.path.exists(preview_file):
+        return {'skipped': True, 'scene_id': scene_id}
+    if not _claim_or_skip(scene_id):
+        return {'skipped': True, 'scene_id': scene_id}
+
     try:
         PreviewVideoGenerator(
             scene_data['video_path'], preview_file, oshash,
@@ -165,6 +190,8 @@ def process_preview(scene_data, index, total, vaapi_supported, vaapi_device):
         log_scene_failure(scene_id, scene_title, "preview generation", e)
         tag_scene_error(scene_id, media_error_tag(), f"preview generation: {e}")
         return {'success': False, 'elapsed_time': time.time() - start_time, 'scene_id': scene_id}
+    finally:
+        release_work(scene_id)
 
 
 def process_marker(marker_data, index, total, vaapi_supported, vaapi_device):
@@ -183,6 +210,9 @@ def process_marker(marker_data, index, total, vaapi_supported, vaapi_device):
     if config.dry_run:
         print(f"[DRY RUN] Would generate marker media for marker {marker_id}")
         return {'success': True, 'elapsed_time': 0, 'marker_id': marker_id}
+
+    if not _claim_or_skip(scene_id):
+        return {'skipped': True, 'marker_id': marker_id}
 
     try:
         result = MarkerGenerator(
@@ -211,6 +241,8 @@ def process_marker(marker_data, index, total, vaapi_supported, vaapi_device):
     except Exception as e:
         log_marker_failure(marker_id, marker_title, "generation", e)
         return {'success': False, 'elapsed_time': time.time() - start_time, 'marker_id': marker_id}
+    finally:
+        release_work(scene_id)
 
 
 def run_batch(items, worker, desc, unit, warn_after, vaapi_supported, vaapi_device):
@@ -310,8 +342,11 @@ def run_standalone(args, vaapi_supported, vaapi_device):
             by_scene = {}
             for marker in discover_missing_markers():
                 by_scene.setdefault(marker['scene_id'], []).append(marker)
-            # One item per scene, so every marker of a scene stays in the same batch
-            return iter(by_scene.values())
+            # One item per scene, so every marker of a scene stays in the same batch.
+            # Random scene order, so nodes started together do not collide.
+            groups = list(by_scene.values())
+            random.shuffle(groups)
+            return iter(groups)
         sources.append(dict(scan=scan_markers, size=config.marker_batch_size, grouped=True,
                             worker=process_marker, desc="🎯 Processing Markers", unit="marker",
                             timeout=300, what="markers needing generation", done="✅ All markers have required media"))
