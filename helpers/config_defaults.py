@@ -17,6 +17,7 @@ DEFAULTS = {
     "stash_scheme": "http",
     "stash_port": 9999,
     "stash_api_key": None,
+    "media_error_tag": None,      # sprite/preview failures; None = use hashing_error_tag
     "phash_backend": "binary",
     "binary": r".\bin\videohashes-windows.exe" if _WINDOWS else "./bin/videohashes-linux",
     "ffmpeg": "ffmpeg",

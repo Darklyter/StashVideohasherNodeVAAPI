@@ -1,6 +1,5 @@
 # stash_utils.py
 
-import fnmatch
 import os
 import re
 import threading
@@ -115,6 +114,61 @@ def failed_this_run(scene_id):
     with _failed_this_run_lock:
         return str(scene_id) in _failed_this_run
 
+# Scenes already processed in this run. A processed scene normally drops out of
+# the "needs a phash" filter; if it does not (e.g. Stash keeps matching it for a
+# reason this tool cannot fix), it must not be picked again and again.
+_done_this_run = set()
+
+def mark_done_this_run(scene_id):
+    with _failed_this_run_lock:
+        _done_this_run.add(str(scene_id))
+
+def skip_this_run(scene_id):
+    """True for scenes that already failed or were already processed in this run."""
+    with _failed_this_run_lock:
+        return str(scene_id) in _failed_this_run or str(scene_id) in _done_this_run
+
+
+def media_error_tag():
+    """Tag for sprite/preview failures: media_error_tag, or hashing_error_tag when unset."""
+    return getattr(config, "media_error_tag", None) or config.hashing_error_tag
+
+def error_tags():
+    """Every error tag this tool sets, without duplicates."""
+    tags = []
+    for tag in (config.hashing_error_tag, config.cover_error_tag, media_error_tag()):
+        if tag not in tags:
+            tags.append(tag)
+    return tags
+
+def check_tags():
+    """
+    Problems with the tag settings: unset (0/None), the same id used twice, or
+    an id Stash does not know. Returns a list of messages (empty when fine).
+    Without valid tags every claim fails and nodes cannot coordinate.
+    """
+    settings = [("hashing_tag", config.hashing_tag), ("hashing_error_tag", config.hashing_error_tag),
+                ("cover_error_tag", config.cover_error_tag)]
+    if getattr(config, "media_error_tag", None):
+        settings.append(("media_error_tag", config.media_error_tag))
+    problems, seen = [], {}
+    for name, value in settings:
+        try:
+            tag_id = int(value)
+        except (TypeError, ValueError):
+            tag_id = 0
+        if tag_id <= 0:
+            problems.append(f"{name} is not set (got {value!r}); set it to a tag id from Stash")
+            continue
+        if tag_id in seen:
+            problems.append(f"{name} and {seen[tag_id]} are both {tag_id}; each needs its own tag")
+            continue
+        seen[tag_id] = name
+        found = stash.call_GQL("query FindTag($id: ID!) { findTag(id: $id) { id name } }", {"id": tag_id})
+        if not (found or {}).get("findTag"):
+            problems.append(f"{name} = {tag_id}, but Stash has no tag with that id")
+    return problems
+
 def _rotate_log_if_needed():
     """Rotate error_log_path if it exceeds error_log_max_mb. Called inside error_log_lock."""
     if config.error_log_max_mb <= 0:
@@ -201,6 +255,16 @@ def pending_scene_filter():
         f["AND"] = {"path": {"value": _glob_to_regex(config.filemask), "modifier": "MATCHES_REGEX"}}
     return f
 
+def matches_filemask(path):
+    """
+    --filemask check for one path, using the same regex that is sent to Stash
+    (only * and ? are wildcards; brackets are literal), so the client-side and
+    server-side checks always agree.
+    """
+    if not config.filemask:
+        return True
+    return re.search(_glob_to_regex(config.filemask), path or '') is not None
+
 def scene_matches_local_filters(scene):
     """Client-side double check of excluded_paths / filemask for a fetched scene."""
     files = scene.get('files') or []
@@ -208,9 +272,7 @@ def scene_matches_local_filters(scene):
         return False
     if is_excluded(files[0].get('path', '')):
         return False
-    if config.filemask:
-        return any(fnmatch.fnmatch(os.path.basename(f.get('path', '')), config.filemask) for f in files)
-    return True
+    return any(matches_filemask(f.get('path', '')) for f in files)
 
 def get_total_scene_count():
     count, _ = stash.find_scenes(
@@ -226,9 +288,10 @@ def iter_scenes_with_files(page_size=100):
     Walk every scene once (stable id order) and yield
     (scene, stash_path, oshash, duration) for scenes that have a file with an
     oshash, are not under excluded_paths and are not tagged as errors.
-    Used by the standalone sprite/preview modes.
+    Used by the standalone sprite/preview modes. Also applies --filemask and
+    skips scenes that already failed in this run.
     """
-    error_tags = {str(config.hashing_error_tag)}
+    skip_tags = {str(config.hashing_error_tag), str(media_error_tag())}
     page = 1
     while True:
         scenes = stash.find_scenes(
@@ -239,7 +302,9 @@ def iter_scenes_with_files(page_size=100):
         if not scenes:
             return
         for scene in scenes:
-            if any(str(t.get('id')) in error_tags for t in scene.get('tags') or []):
+            if any(str(t.get('id')) in skip_tags for t in scene.get('tags') or []):
+                continue
+            if failed_this_run(scene['id']):
                 continue
             oshash = None
             video_path = None
@@ -253,7 +318,7 @@ def iter_scenes_with_files(page_size=100):
                         break
                 if oshash:
                     break
-            if not oshash or not video_path or is_excluded(video_path):
+            if not oshash or not video_path or is_excluded(video_path) or not matches_filemask(video_path):
                 continue
             yield scene, video_path, oshash, duration
         if len(scenes) < page_size:
@@ -312,21 +377,27 @@ def update_cover(scene_id, cover_data):
     return stash.update_scene({"id": scene_id, "cover_image": cover_data})
 
 def get_error_scenes():
-    """Get scenes with error tags for retry"""
-    return stash.find_scenes(
-        f={"tags": {"value": [config.hashing_error_tag, config.cover_error_tag], "modifier": "INCLUDES"}},
+    """
+    Scenes with any error tag, for --retry-errors / --clear-error-tags,
+    limited to scenes allowed by excluded_paths and --filemask.
+    """
+    scenes = stash.find_scenes(
+        f={"tags": {"value": error_tags(), "modifier": "INCLUDES"}},
         filter={"sort": "created_at", "direction": "DESC", "per_page": -1},
         fragment="id files{id path fingerprints{value type}} paths{screenshot}"
-    )
+    ) or []
+    return [s for s in scenes if scene_matches_local_filters(s)]
 
 def clear_error_tags(scene_ids):
     """Clear error tags from scenes"""
     if config.dry_run:
         print(f"[DRY RUN] Would clear error tags from {len(scene_ids)} scenes")
         return
-    for scene_id in scene_ids:
-        stash.update_scenes({"ids": [scene_id], "tag_ids": {"ids": config.hashing_error_tag, "mode": "REMOVE"}})
-        stash.update_scenes({"ids": [scene_id], "tag_ids": {"ids": config.cover_error_tag, "mode": "REMOVE"}})
+    if not scene_ids:
+        return
+    # One request per tag for the whole list
+    for tag in error_tags():
+        stash.update_scenes({"ids": list(scene_ids), "tag_ids": {"ids": tag, "mode": "REMOVE"}})
 
 def get_hashing_scenes():
     """Get scenes currently tagged with the in-process hashing tag"""

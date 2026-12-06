@@ -3,7 +3,7 @@
 import os
 import sys
 import subprocess
-from helpers.stash_utils import stash
+from helpers.stash_utils import stash, check_tags
 from helpers import ffmpeg_utils
 import config
 
@@ -15,6 +15,16 @@ def check_stash_connection():
         return True, "Stash API connection successful"
     except Exception as e:
         return False, f"Stash API connection failed: {e}"
+
+def check_stash_tags():
+    """Verify the tag ids in config.py are set, distinct and exist in Stash"""
+    try:
+        problems = check_tags()
+    except Exception as e:
+        return False, f"Could not check tags: {e}"
+    if problems:
+        return False, "; ".join(problems)
+    return True, "Tag ids found in Stash"
 
 def check_phash_backend():
     """Verify the configured phash backend is ready"""
@@ -150,6 +160,7 @@ def run_health_check(vaapi_device=None):
     """Run all health checks and return results"""
     checks = [
         ("Stash API Connection", check_stash_connection),
+        ("Stash Tags", check_stash_tags),
         ("PHash Backend", check_phash_backend),
         ("FFmpeg/FFprobe", check_ffmpeg_available),
         ("Output Paths", check_output_paths),

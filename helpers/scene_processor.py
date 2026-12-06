@@ -17,8 +17,25 @@ from helpers.preview_video_generator import PreviewVideoGenerator
 from helpers.phash_generator import compute_phash
 from helpers.stash_utils import (
     claim_scene, release_scene, tag_scene_error, is_scene_claimed,
-    update_phash, update_cover, log_scene_failure, mark_failed_this_run
+    update_phash, update_cover, log_scene_failure, mark_failed_this_run,
+    mark_done_this_run, media_error_tag
 )
+
+
+def _has_phash(file):
+    return any((fp.get('type') or '').lower() == 'phash' for fp in file.get('fingerprints') or [])
+
+
+def _files_needing_phash(scene):
+    """The scene's files without a phash, primary file first."""
+    return [f for f in scene.get('files') or [] if not _has_phash(f)]
+
+
+def _compute_phash(path, vaapi_supported, vaapi_device):
+    if config.phash_backend == "binary":
+        proc = ffmpeg_utils.run([config.binary, '-json', path], timeout=300)
+        return phash_from_binary_output(proc.stdout)
+    return compute_phash(path, vaapi_device=vaapi_device if vaapi_supported else None)['phash']
 
 
 def _release_safely(scene_id, filename_pretty):
@@ -110,7 +127,6 @@ def process_scene(scene, index=None, total_batch=None, vaapi_supported=False, va
         return result(False)
 
     success = True
-    file_id = scene['files'][0]['id']
     stash_path = scene['files'][0]['path']
     filename_pretty = os.path.basename(stash_path)
 
@@ -168,26 +184,32 @@ def process_scene(scene, index=None, total_batch=None, vaapi_supported=False, va
             if binary_backend:
                 print(f"🟡 [DEBUG] CLI: {config.binary} -json '{filename}'")
         phash_start = time.time()
-        if config.dry_run:
-            print(f"[DRY RUN] Would compute phash for {filename}")
-            performed_options.append("phash (dry run)")
-        else:
+        # Hash every file of the scene that has no phash yet. Usually that is
+        # just the primary file; a scene with several files (e.g. after a merge)
+        # stays in the "needs a phash" filter until all of them have one. A scene
+        # retried only for a cover error has nothing to hash here.
+        for file in _files_needing_phash(scene):
+            local_path = filename if file is scene['files'][0] else os.path.normpath(translate_path(file['path']))
+            label = filename_pretty if file is scene['files'][0] else os.path.basename(file['path'])
+            if config.dry_run:
+                print(f"[DRY RUN] Would compute phash for {local_path}")
+                performed_options.append("phash (dry run)")
+                continue
             try:
-                if binary_backend:
-                    proc = ffmpeg_utils.run([config.binary, '-json', filename], timeout=300)
-                    phash = phash_from_binary_output(proc.stdout)
-                else:
-                    phash = compute_phash(filename, vaapi_device=vaapi_device if vaapi_supported else None)['phash']
-                update_phash(file_id, phash)
-                performed_options.append("phash")
+                if not os.path.exists(local_path):
+                    raise FileNotFoundError(
+                        f"File not found after translation (stash: '{file['path']}', local: '{local_path}')")
+                update_phash(file['id'], _compute_phash(local_path, vaapi_supported, vaapi_device))
+                performed_options.append("phash" if file is scene['files'][0] else f"phash ({label})")
                 if config.debug:
-                    print(f"🟡 [DEBUG] Finished phash generation for {filename_pretty} in {time.time() - phash_start:.2f} seconds")
+                    print(f"🟡 [DEBUG] Finished phash generation for {label} in {time.time() - phash_start:.2f} seconds")
             except Exception as e:
                 detail = ffmpeg_utils.error_detail(e)
-                log_scene_failure(scene_id, filename_pretty, "hashing", detail)
+                log_scene_failure(scene_id, label, "hashing", detail)
                 tag_scene_error(scene_id, config.hashing_error_tag, detail)
                 success = False
                 # Don't return early - release_scene in finally block
+        phash_ok = success
 
         # ── Cover ──────────────────────────────────────────
         try:
@@ -222,7 +244,7 @@ def process_scene(scene, index=None, total_batch=None, vaapi_supported=False, va
                             print(f"🟡 [DEBUG] Finished sprite generation for {filename_pretty} in {time.time() - sprite_start:.2f} seconds")
                     except Exception as e:
                         log_scene_failure(scene_id, filename_pretty, "sprite generation", e)
-                        tag_scene_error(scene_id, config.hashing_error_tag, str(e))
+                        tag_scene_error(scene_id, media_error_tag(), str(e))
                         success = False
                         # Don't return early - continue to release scene
 
@@ -251,12 +273,14 @@ def process_scene(scene, index=None, total_batch=None, vaapi_supported=False, va
                             print(f"🟡 [DEBUG] Finished preview generation for {filename_pretty} in {time.time() - preview_start:.2f} seconds")
                     except Exception as e:
                         log_scene_failure(scene_id, filename_pretty, "preview generation", e)
-                        tag_scene_error(scene_id, config.hashing_error_tag, str(e))
+                        tag_scene_error(scene_id, media_error_tag(), str(e))
                         success = False
                         # Don't return early - continue to release scene
 
         # ── Markers (integrated mode) ──────────────────────
-        if config.generate_markers and success:
+        # Markers only need the video file, so a failed sprite or preview does
+        # not block them; a failed phash (often a damaged file) still does.
+        if config.generate_markers and phash_ok:
             try:
                 from helpers.marker_generator import MarkerGenerator
                 from helpers.stash_utils import get_scene_markers_with_files, log_marker_failure
@@ -313,3 +337,4 @@ def process_scene(scene, index=None, total_batch=None, vaapi_supported=False, va
 
     finally:
         _release_safely(scene_id, filename_pretty)
+        mark_done_this_run(scene_id)

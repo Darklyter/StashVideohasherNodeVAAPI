@@ -15,7 +15,8 @@ from helpers.scene_discovery import discover_scenes
 from helpers.scene_processor import process_scene
 from helpers.stash_utils import (
     get_total_scene_count, get_error_scenes, clear_error_tags, get_hashing_scenes,
-    clear_hashing_tags, reset_terminal, log_scene_failure, log_marker_failure, tag_scene_error
+    clear_hashing_tags, reset_terminal, log_scene_failure, log_marker_failure, tag_scene_error,
+    media_error_tag, check_tags
 )
 from helpers.health_check import run_health_check
 from helpers.statistics import batch_stats
@@ -47,6 +48,11 @@ def apply_cli_args(args):
                 print(f"❌ {flag} must be at least 1 (got {value})")
                 sys.exit(1)
             setattr(config, target, value)
+    for flag, value in (("--sprite-batch-size", args.sprite_batch_size),
+                        ("--preview-batch-size", args.preview_batch_size)):
+        if value is not None and value < 1:
+            print(f"❌ {flag} must be at least 1 (got {value})")
+            sys.exit(1)
     if args.batch_sleep is not None:
         config.batch_sleep = max(0, args.batch_sleep)
     if args.filemask:
@@ -120,7 +126,7 @@ def process_sprite(scene_data, index, total, vaapi_supported, vaapi_device):
 
     except Exception as e:
         log_scene_failure(scene_id, scene_title, "sprite generation", e)
-        tag_scene_error(scene_id, config.hashing_error_tag, f"sprite generation: {e}")
+        tag_scene_error(scene_id, media_error_tag(), f"sprite generation: {e}")
         return {'success': False, 'elapsed_time': time.time() - start_time, 'scene_id': scene_id}
 
 
@@ -157,7 +163,7 @@ def process_preview(scene_data, index, total, vaapi_supported, vaapi_device):
 
     except Exception as e:
         log_scene_failure(scene_id, scene_title, "preview generation", e)
-        tag_scene_error(scene_id, config.hashing_error_tag, f"preview generation: {e}")
+        tag_scene_error(scene_id, media_error_tag(), f"preview generation: {e}")
         return {'success': False, 'elapsed_time': time.time() - start_time, 'scene_id': scene_id}
 
 
@@ -285,14 +291,14 @@ def run_standalone(args, vaapi_supported, vaapi_device):
     if args.standalone_sprites:
         from helpers.sprite_discovery import iter_missing_sprites
         print("🖼️ Discovering scenes missing sprites...")
-        sources.append(dict(scan=iter_missing_sprites, size=args.sprite_batch_size or 25,
+        sources.append(dict(scan=iter_missing_sprites, size=25 if args.sprite_batch_size is None else args.sprite_batch_size,
                             worker=process_sprite, desc="🖼️ Generating Sprites", unit="sprite",
                             timeout=600, what="scenes needing sprites", done="✅ All scenes have sprites"))
 
     if args.standalone_previews:
         from helpers.preview_discovery import iter_missing_previews
         print("🎞️ Discovering scenes missing previews...")
-        sources.append(dict(scan=iter_missing_previews, size=args.preview_batch_size or 25,
+        sources.append(dict(scan=iter_missing_previews, size=25 if args.preview_batch_size is None else args.preview_batch_size,
                             worker=process_preview, desc="🎞️ Generating Previews", unit="preview",
                             timeout=600, what="scenes needing previews", done="✅ All scenes have previews"))
 
@@ -665,6 +671,18 @@ def _run(args):
         clear_hashing_tags(scene_ids)
         print(f"✅ Cleared hashing tag from {len(scene_ids)} scenes.")
         return 0
+
+    # A dry run skips the health check, but wrong tag ids would still make every
+    # claim fail, so check them in any case
+    if config.dry_run:
+        try:
+            problems = check_tags()
+        except Exception as e:
+            problems = [f"could not check tags: {e}"]
+        if problems:
+            for problem in problems:
+                print(f"❌ {problem}")
+            return 1
 
     # Run health checks before processing (unless disabled)
     if not config.dry_run:
