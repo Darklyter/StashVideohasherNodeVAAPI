@@ -21,7 +21,9 @@ stash_api_key = None      # Set your API key here (Stash → Settings → Securi
 # PHash Backend
 # ─────────────────────────────────────────────
 phash_backend  = "binary"    # "binary"   — use the peolic/videohashes binary (default, exact match)
-                             # "internal" — pure-Python implementation (no binary needed, ~75% bit-exact)
+                             # "internal" — pure-Python implementation (no binary needed; needs numpy and
+                             #              scipy; can decode on the GPU; frames are taken the same way as
+                             #              the binary, and hashes matched Stash's on the files tested)
 binary_windows = r".\bin\videohashes-windows.exe"
 binary_linux   = r"./bin/videohashes-linux"
 binary         = binary_windows if windows else binary_linux
@@ -54,6 +56,13 @@ excluded_paths = [
 hashing_tag       = 0  # "In Process"    — scenes actively being worked on
 hashing_error_tag = 0  # "Hashing Error" — phash generation failed
 cover_error_tag   = 0  # "Cover Error"   — cover image extraction failed
+media_error_tag   = None  # "Media Error" — sprite or preview generation failed (None = use hashing_error_tag).
+                          # A separate tag keeps a scene with a good phash out of the phash error list.
+
+# A node that is killed (power loss, kill -9, OOM) leaves its scenes tagged "In Process".
+# Claims older than this many hours are released at startup; 0 = never (use --clear-hashing-tags).
+# Stale-ness is judged by the scene's last update in Stash, so keep this well above your longest scene.
+stale_claim_hours = 6
 
 # ─────────────────────────────────────────────
 # Path Translations
@@ -105,6 +114,9 @@ vaapi_override = None    # Set by --vaapi / --novaapi CLI flags at runtime (do n
 # Sprite Generation
 # ─────────────────────────────────────────────
 generate_sprite = True  # --generate-sprite: Enable sprite image generation
+sprite_fast_seek = False # Long videos only (frames more than 10 s apart): grab each sprite frame from the
+                         # next keyframe instead of decoding up to the exact time. Much faster on
+                         # software decode; a tile can be up to one keyframe interval late.
 
 # ─────────────────────────────────────────────
 # Preview Video Generation

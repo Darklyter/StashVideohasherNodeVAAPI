@@ -5,9 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.5.0] - 2026-12-06
 
 ### Added
+- **Stale-claim recovery** - A node that dies (power loss, `kill -9`, out of memory) used to leave its scenes tagged "In Process" for good. At startup, claims older than `stale_claim_hours` (default 6, judged by the scene's last update in Stash) are now released. `0` turns this off
+- **`--status`** - Shows from Stash how many scenes still need a phash, how many are in process (and the age of the oldest claim), and the count on each error tag
+- **Run totals and exit codes** - Totals for the whole run are printed at exit. Exit code is 1 when every item attempted failed (for example a missing mount), when Stash stays unreachable, or when a health check fails; 130 after Ctrl+C
+- **`media_error_tag`** (optional) - Sprite and preview failures get their own tag instead of `hashing_error_tag`, so a scene with a good phash stays out of the phash error list. A failed sprite or preview no longer blocks marker generation
+- **Tag check at startup** - The health check, and a dry run, check that the tag IDs are set, distinct and known to Stash
+- **`sprite_fast_seek`** (opt-in) - For long videos, sprite frames come from the next keyframe instead of an exact seek. Much faster with software decode; a frame the fast seek misses is grabbed exactly
+- **Standalone modes claim scenes** - `--standalone-sprites`, `--standalone-previews` and `--standalone-markers` claim scenes like the default mode, skip scenes another node holds, and start at a random point so nodes don't work in lockstep
 - **CUDA decode for frame extraction** - On NVIDIA systems without VAAPI, sprite frames and the internal phash backend can decode and scale on the GPU. Frames are grabbed several per ffmpeg process, because starting a CUDA context for every frame is slower than software decode. Controlled by `cuda_decode` (`None` follows `nvenc`); falls back to software per video. The `binary` phash backend runs its own ffmpeg and is not affected
 - **GPU decode for previews and marker clips** - With VAAPI, or NVENC plus CUDA decode, clips are now decoded, scaled and encoded on the GPU (`hw_decode = True`, the default). A video the GPU cannot decode falls back to CPU decode with the same encoder
 - **Defaults for settings missing from `config.py`** - A `config.py` written for an older release no longer fails with `module 'config' has no attribute ...`; settings it lacks take the values from `config.py.example`
@@ -15,10 +22,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Low-memory brake** - When available system memory falls below `low_memory_mb` (default: 10% of RAM, between 1 and 4 GB), ffmpeg processes are started one at a time instead of in parallel, and below half of that each start pauses for up to two minutes. Set `low_memory_mb = 0` to turn it off
 
 ### Fixed
+- **Stash outages** - Every Stash request has a timeout (10 s connect, 300 s read); connection errors, timeouts, 5xx responses and "database is locked" are retried. The main loops wait and retry (10 s doubling to 5 min) instead of exiting with a traceback, and give up after 10 failures in a row
+- **Scenes picked again and again** - A scene that failed is not retried in the same run, even when its error tag could not be written (Stash down, `--dry-run`). `--dry-run` does one batch and exits
+- **Slow scenes counted as failures** - The 10-minute per-scene "timeout" could not stop anything and counted slow successes as failures. It now only prints a "still running" notice; each ffmpeg command and Stash request has its own timeout
+- **Multi-file scenes** - Every file of a scene without a phash is hashed, not only the first
+- **Rotated (phone) videos** - Sprites, previews and marker clips came out sideways with GPU decode, and the internal backend with `phash_gpu_scale` hashed them sideways. They are now scaled on the CPU, where autorotation applies (#1)
+- **Files whose audio outlasts the video** - Sprites and previews are planned from the video stream's duration, not the container's. A sprite frame that cannot be grabbed reuses the previous one instead of failing the sprite; preview clips without video are left out
+- **VAAPI detection** - Only a device that can encode H.264 is chosen. An auto-detected device that fails the startup test encode is dropped instead of aborting the run
+- **Internal phash backend** - Files with several video streams hash the same stream as the binary; GPU failures are reported and, after 5 in a row, the rest of the run uses software decode; a frame grab with no output gives a clear error
+- **numpy/scipy no longer needed for the binary backend** - They are only imported when `phash_backend = "internal"`
+- **`--retry-errors` and `--clear-error-tags`** respect `excluded_paths` and `--filemask`; standalone modes respect `--filemask`
+- **`--filemask` with `[` or `]`** - Only `*` and `?` are wildcards, the same in the Stash query and the local check
+- **Missing-file errors** name both the Stash path and the translated local path
 - **Memory use of batched GPU frame extraction** - One ffmpeg process decoding 8 frames of a 4K file held several GB, and three ran at once. Decoders per process now shrink with the frame size, each is single-threaded, and at most two processes run together
 - **Meaningless phashes for damaged files** - A file whose duration cannot be read got a phash built from 25 copies of its first frame. Such hashes are now rejected and the scene is tagged with the hashing error tag
 - **NVENC health check on newer NVIDIA cards** - The test frame was smaller than the minimum those cards accept
 - **10-bit sources** - Previews and marker clips encoded with NVENC or libx264 after CPU decode are now always 8-bit 4:2:0. 10-bit input failed outright on NVENC and produced a profile browsers cannot play with libx264
+
+### Changed
+- `--clear-hashing-tags` warns that it also releases live claims of other nodes, and asks for `yes` when run from a terminal
+- VAAPI sprite frames are grabbed several per ffmpeg process, like CUDA
+- Pillow 9.1.0 or newer is required
+- The internal phash backend's description no longer says "~75% bit-exact": frames are taken the same way as the binary, and on the files tested its hashes matched Stash's
 
 ## [1.4.0] - 2026-11-24
 
