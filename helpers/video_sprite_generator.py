@@ -13,6 +13,12 @@ import config
 from helpers import ffmpeg_utils
 
 
+# sprite_fast_seek only applies when sprite frames are further apart than this
+# (seconds): videos longer than about 13.5 minutes. Closer frames would often
+# land on the same keyframe.
+FAST_SEEK_MIN_INTERVAL = 10
+
+
 class VideoSpriteGenerator:
     def __init__(self, video_path, sprite_path, vtt_path, filehash, ffmpeg='ffmpeg', ffprobe='ffprobe', total_shots=81, max_width=160, max_height=90, columns=9, rows=9, use_vaapi=None, vaapi_device=None):
         # max_height is accepted for backwards compatibility; tile height now follows
@@ -42,7 +48,16 @@ class VideoSpriteGenerator:
         # picture would otherwise put the last frames after the end of the video
         return ffmpeg_utils.probe_video_duration(self.video_path)
 
-    def _frame_command(self, timestamp, output_file, hw_decode):
+    def _frame_command(self, timestamp, output_file, hw_decode, fast=False):
+        cmd = self._frame_command_exact(timestamp, output_file, hw_decode)
+        if fast:
+            # Decode keyframes only: the tile is the first keyframe at or after the
+            # timestamp instead of the exact frame, which is several times faster
+            cmd.insert(cmd.index('-ss'), '-skip_frame')
+            cmd.insert(cmd.index('-ss'), 'nokey')
+        return cmd
+
+    def _frame_command_exact(self, timestamp, output_file, hw_decode):
         if hw_decode == 'vaapi' and not self.gpu_scale:
             # GPU decode, frame downloaded and scaled (and autorotated) on the CPU
             return [
@@ -71,20 +86,28 @@ class VideoSpriteGenerator:
             '-c:v', 'png', output_file,
         ]
 
-    def extract_frame(self, i, interval):
+    def extract_frame(self, i, interval, fast=False):
         timestamp = i * interval
         output_file = os.path.join(self.temp_dir, f'frame_{i:03d}.png')
+
+        def grab(hw_decode, fast):
+            ffmpeg_utils.run(self._frame_command(timestamp, output_file, hw_decode, fast), timeout=120)
+            if fast and not (os.path.exists(output_file) and os.path.getsize(output_file) > 0):
+                # No keyframe after this timestamp: ffmpeg exits 0 without a
+                # frame. Take the exact frame instead.
+                ffmpeg_utils.run(self._frame_command(timestamp, output_file, hw_decode), timeout=120)
+
         hw_decode = self.hw_decode
         if hw_decode == 'vaapi':
             try:
-                ffmpeg_utils.run(self._frame_command(timestamp, output_file, hw_decode), timeout=120)
+                grab(hw_decode, fast)
                 return i, timestamp, output_file
             except Exception:
                 # Hardware decode is not available for every codec/driver —
                 # use software for this and all remaining frames of this video.
                 self.hw_decode = None
         try:
-            ffmpeg_utils.run(self._frame_command(timestamp, output_file, None), timeout=120)
+            grab(None, fast)
         except Exception as e:
             raise RuntimeError(f"ffmpeg failed extracting frame {i}: {ffmpeg_utils.error_detail(e)}")
         return i, timestamp, output_file
@@ -101,23 +124,36 @@ class VideoSpriteGenerator:
             rotation = ffmpeg_utils.probe_rotation(self.video_path)
             self.gpu_scale = not rotation
 
-        if self.hw_decode == 'cuda':
-            # All frames in a few ffmpeg processes (see ffmpeg_utils.cuda_extract_frames)
+        # Keyframe-only seeking (opt-in): only worth it, and only free of repeated
+        # tiles, when frames are well apart. Uses the per-frame commands.
+        fast = bool(getattr(config, "sprite_fast_seek", False)) and interval > FAST_SEEK_MIN_INTERVAL
+
+        if self.hw_decode == 'cuda' or (self.hw_decode == 'vaapi' and not fast):
+            # All frames in a few ffmpeg processes sharing one GPU context
+            # (ffmpeg_utils.hw_extract_frames) instead of one process per frame:
+            # same frames, much less CPU, and at most two GPU processes at a time
             frames = [(i, i * interval, os.path.join(self.temp_dir, f'frame_{i:03d}.png'))
                       for i in range(self.total_shots)]
+            jobs = [(ts, path) for _, ts, path in frames]
             try:
-                ffmpeg_utils.cuda_extract_frames(
-                    self.video_path, [(ts, path) for _, ts, path in frames], self.max_width,
-                    gpu_scale=self.gpu_scale)
+                if self.hw_decode == 'cuda':
+                    ffmpeg_utils.cuda_extract_frames(self.video_path, jobs, self.max_width,
+                                                     gpu_scale=self.gpu_scale)
+                else:
+                    ffmpeg_utils.hw_extract_frames(self.video_path, jobs, self.max_width, 'vaapi',
+                                                   device=self.vaapi_device, gpu_scale=self.gpu_scale)
                 return interval, self._fill_missing(frames)
+            except ffmpeg_utils.ShutdownRequested:
+                raise
             except Exception:
-                # Codec the GPU cannot decode, or out of GPU memory — use software
+                # Codec the GPU cannot decode, several video streams, a frame past
+                # the end, out of GPU memory... — use software for this video
                 self.hw_decode = None
 
         frames = []
         executor = ThreadPoolExecutor(max_workers=config.max_workers)
         try:
-            futures = [executor.submit(self.extract_frame, i, interval) for i in range(self.total_shots)]
+            futures = [executor.submit(self.extract_frame, i, interval, fast) for i in range(self.total_shots)]
             iterator = tqdm(futures, desc="🖼️ Extracting Screenshots", unit="frame") if config.verbose else futures
             for future in iterator:
                 frames.append(future.result())

@@ -15,9 +15,10 @@ from helpers.ffmpeg_utils import shutdown_event, ShutdownRequested
 from helpers.scene_discovery import discover_scenes
 from helpers.scene_processor import process_scene
 from helpers.stash_utils import (
+    stash,
     get_total_scene_count, get_error_scenes, clear_error_tags, get_hashing_scenes,
     clear_hashing_tags, reset_terminal, log_scene_failure, log_marker_failure, tag_scene_error,
-    media_error_tag, check_tags, claim_for_work, release_work
+    media_error_tag, check_tags, claim_for_work, release_work, release_stale_claims, stale_claims
 )
 from helpers.health_check import run_health_check
 from helpers.statistics import batch_stats
@@ -92,7 +93,8 @@ def signal_handler(signum, frame):
         print(f"\n🛑 Received {signal_name}. Stopping running jobs and exiting... (press Ctrl+C again to force quit)")
         ffmpeg_utils.request_shutdown()
     else:
-        print("\n🛑 Forced exit. Scenes left tagged as in-process can be released with --clear-hashing-tags.")
+        print("\n🛑 Forced exit. Scenes left tagged as in-process are released automatically by the next run "
+              "once older than stale_claim_hours (or now with --clear-hashing-tags).")
         ffmpeg_utils.kill_all()
         reset_terminal()
         os._exit(130)
@@ -351,6 +353,7 @@ def run_standalone(args, vaapi_supported, vaapi_device):
                             worker=process_marker, desc="🎯 Processing Markers", unit="marker",
                             timeout=300, what="markers needing generation", done="✅ All markers have required media"))
 
+    _release_stale_claims()
     outage = StashOutage()
     while not shutdown_event.is_set():
         ffmpeg_utils.clean_tmp()
@@ -395,7 +398,15 @@ def run_standalone(args, vaapi_supported, vaapi_device):
             break
         if sleep_between_batches():
             break
-    return 0
+    return _finish_run()
+
+
+def _finish_run():
+    """Print the whole-run total and return the exit code (1 when every item failed)."""
+    summary = batch_stats.run_summary()
+    if summary:
+        print(summary)
+    return batch_stats.run_exit_code()
 
 
 class StashOutage:
@@ -425,11 +436,46 @@ class StashOutage:
         return not shutdown_event.wait(timeout=delay)
 
 
+def _tag_count(tag_id):
+    count, _ = stash.find_scenes(f={"tags": {"value": [tag_id], "modifier": "INCLUDES"}},
+                                 filter={"per_page": 1}, fragment="id", get_count=True)
+    return count
+
+
+def show_status():
+    """--status: what every node sees in Stash right now. Read-only."""
+    from helpers.stash_utils import error_tags
+    print(f"📊 Status from Stash at {config.stash_host}:{config.stash_port}")
+    print(f"  ⏳ Scenes waiting for a phash: {get_total_scene_count()}")
+    claims = stale_claims(0)
+    if claims:
+        stale = [age for _, age in claims if config.stale_claim_hours and age >= config.stale_claim_hours]
+        print(f"  🔒 In process now: {len(claims)} (oldest {max(age for _, age in claims):.1f}h"
+              + (f", {len(stale)} older than {config.stale_claim_hours}h will be released by the next run)" if stale else ")"))
+    else:
+        print("  🔒 In process now: 0")
+    names = {config.hashing_error_tag: "phash errors", config.cover_error_tag: "cover errors"}
+    for tag in error_tags():
+        print(f"  ❌ {names.get(tag, 'media errors')} (tag {tag}): {_tag_count(tag)}")
+    return 0
+
+
+def _release_stale_claims():
+    """Release claims left by crashed nodes; a Stash error here must not stop the run."""
+    try:
+        release_stale_claims()
+    except ShutdownRequested:
+        raise
+    except Exception as e:
+        print(f"⚠️ Could not check for stale in-process claims: {e}")
+
+
 def run_scenes(args, vaapi_supported, vaapi_device):
     """
     Default mode: phash + cover (+ sprite / preview / markers) for scenes missing a phash.
     Returns the process exit code.
     """
+    _release_stale_claims()
     retry_queue = None
     empty_pages = 0
     outage = StashOutage()
@@ -496,7 +542,7 @@ def run_scenes(args, vaapi_supported, vaapi_device):
             break
         if sleep_between_batches():
             break
-    return 0
+    return _finish_run()
 
 
 def main():
@@ -589,7 +635,8 @@ Other useful options:
     utilities.add_argument("--health-check", action="store_true", help="Run system health checks and exit")
     utilities.add_argument("--retry-errors", action="store_true", help="Process scenes with error tags (retry failed scenes)")
     utilities.add_argument("--clear-error-tags", action="store_true", help="Clear error tags from all scenes and exit")
-    utilities.add_argument("--clear-hashing-tags", action="store_true", help="Clear stuck in-process tags (use after a crash) and exit")
+    utilities.add_argument("--clear-hashing-tags", action="store_true", help="Clear ALL in-process tags, including live claims of other nodes, and exit (claims older than stale_claim_hours are released automatically)")
+    utilities.add_argument("--status", action="store_true", help="Show the cluster-wide backlog, in-process claims and error counts from Stash, and exit")
 
     args = parser.parse_args()
     apply_cli_args(args)
@@ -707,6 +754,9 @@ def _run(args):
         print(f"✅ Cleared error tags from {len(scene_ids)} scenes.")
         return 0
 
+    if args.status:
+        return show_status()
+
     if args.clear_hashing_tags:
         print("🏷️  Fetching scenes with stuck in-process tags...")
         hashing_scenes = get_hashing_scenes()
@@ -714,6 +764,12 @@ def _run(args):
             print("✅ No scenes with stuck hashing tags found.")
             return 0
         scene_ids = [s['id'] for s in hashing_scenes]
+        print(f"⚠️ This releases ALL {len(scene_ids)} in-process claims, including scenes other nodes "
+              f"are working on right now. Claims older than {config.stale_claim_hours}h are released "
+              f"automatically at the start of every run.")
+        if sys.stdin.isatty() and input("Type 'yes' to continue: ").strip().lower() != "yes":
+            print("Cancelled.")
+            return 1
         print(f"🏷️  Clearing hashing tag from {len(scene_ids)} scenes...")
         clear_hashing_tags(scene_ids)
         print(f"✅ Cleared hashing tag from {len(scene_ids)} scenes.")

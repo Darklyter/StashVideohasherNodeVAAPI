@@ -18,6 +18,8 @@ DEFAULTS = {
     "stash_port": 9999,
     "stash_api_key": None,
     "media_error_tag": None,      # sprite/preview failures; None = use hashing_error_tag
+    "stale_claim_hours": 6,       # release in-process claims older than this at startup (0 = never)
+    "sprite_fast_seek": False,    # sprites from keyframes only (faster, tiles up to one GOP late)
     "phash_backend": "binary",
     "binary": r".\bin\videohashes-windows.exe" if _WINDOWS else "./bin/videohashes-linux",
     "ffmpeg": "ffmpeg",

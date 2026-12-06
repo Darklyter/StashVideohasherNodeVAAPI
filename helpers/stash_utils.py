@@ -436,11 +436,11 @@ def clear_error_tags(scene_ids):
         stash.update_scenes({"ids": list(scene_ids), "tag_ids": {"ids": tag, "mode": "REMOVE"}})
 
 def get_hashing_scenes():
-    """Get scenes currently tagged with the in-process hashing tag"""
+    """Scenes currently tagged with the in-process hashing tag, with their last update time."""
     return stash.find_scenes(
         f={"tags": {"value": [config.hashing_tag], "modifier": "INCLUDES"}},
         filter={"per_page": -1},
-        fragment="id"
+        fragment="id updated_at"
     )
 
 def clear_hashing_tags(scene_ids):
@@ -448,8 +448,54 @@ def clear_hashing_tags(scene_ids):
     if config.dry_run:
         print(f"[DRY RUN] Would clear hashing tag from {len(scene_ids)} scenes")
         return
-    for scene_id in scene_ids:
-        stash.update_scenes({"ids": [scene_id], "tag_ids": {"ids": config.hashing_tag, "mode": "REMOVE"}})
+    if scene_ids:
+        stash.update_scenes({"ids": list(scene_ids), "tag_ids": {"ids": config.hashing_tag, "mode": "REMOVE"}})
+
+
+def _parse_stash_time(value):
+    """Stash timestamps look like '2026-12-05T22:16:45-05:00' (or end in 'Z')."""
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+
+def stale_claims(max_age_hours, now=None):
+    """
+    Scenes whose in-process claim is older than max_age_hours: left behind by a
+    node that crashed, lost power or was force-quit. Claiming a scene updates
+    it, so its updated_at is the claim time at the latest (later updates, e.g.
+    the cover, only make a claim look newer, which errs on the safe side).
+    Returns [(scene_id, age_hours), ...].
+    """
+    now = now or datetime.now().astimezone()
+    stale = []
+    for scene in get_hashing_scenes() or []:
+        updated = _parse_stash_time(scene.get("updated_at"))
+        if updated is None:
+            continue
+        if updated.tzinfo is None:
+            updated = updated.astimezone()
+        age = (now - updated).total_seconds() / 3600
+        if age >= max_age_hours:
+            stale.append((scene["id"], age))
+    return stale
+
+def release_stale_claims():
+    """
+    Release claims older than config.stale_claim_hours (0/None disables).
+    Run at the start of every processing run, so scenes of a crashed node are
+    picked up again without touching claims that live nodes are working on.
+    """
+    hours = getattr(config, "stale_claim_hours", 0)
+    if not hours or hours <= 0:
+        return []
+    stale = stale_claims(hours)
+    if stale:
+        oldest = max(age for _, age in stale)
+        print(f"🧹 Releasing {len(stale)} stale in-process claim(s) older than {hours}h "
+              f"(oldest {oldest:.1f}h)")
+        clear_hashing_tags([scene_id for scene_id, _ in stale])
+    return stale
 
 def get_scene_markers_with_files(scene_id):
     """

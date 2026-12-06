@@ -14,6 +14,11 @@ class BatchStatistics:
         self.failed = 0
         self.start_time = None
         self.scene_times = []
+        # Whole-run totals (not reset per batch)
+        self.run_batches = 0
+        self.run_successful = 0
+        self.run_failed = 0
+        self.run_start = None
 
     def start_batch(self, total_scenes):
         """Initialize batch tracking"""
@@ -23,11 +28,15 @@ class BatchStatistics:
             self.failed = 0
             self.start_time = time.time()
             self.scene_times = []
+            self.run_batches += 1
+            if self.run_start is None:
+                self.run_start = self.start_time
 
     def record_success(self, elapsed_time=None):
         """Record successful scene processing"""
         with self.lock:
             self.successful += 1
+            self.run_successful += 1
             if elapsed_time:
                 self.scene_times.append(elapsed_time)
 
@@ -35,6 +44,21 @@ class BatchStatistics:
         """Record failed scene processing"""
         with self.lock:
             self.failed += 1
+            self.run_failed += 1
+
+    def run_summary(self):
+        """One-line total for the whole run, or None when nothing ran."""
+        with self.lock:
+            if not self.run_batches:
+                return None
+            elapsed = time.time() - self.run_start
+            return (f"📈 Run total: {self.run_successful} succeeded, {self.run_failed} failed "
+                    f"in {self.run_batches} batch(es), {self._format_duration(elapsed)}")
+
+    def run_exit_code(self):
+        """1 when the run attempted work and every item failed (e.g. a missing mount), else 0."""
+        with self.lock:
+            return 1 if self.run_failed and not self.run_successful else 0
 
     def get_summary(self):
         """Get formatted statistics summary"""
