@@ -390,6 +390,31 @@ def probe_frame_pixels(video_path, timeout=60):
         return None
 
 
+def probe_rotation(video_path, timeout=60):
+    """
+    Display rotation of the first video stream in degrees (0, 90, 180 or 270),
+    0 when there is none or it cannot be read. Phones store portrait video as
+    landscape frames plus this rotation flag.
+    """
+    try:
+        result = run(
+            [config.ffprobe, '-v', 'error', '-select_streams', 'v:0',
+             '-show_entries', 'stream_side_data=rotation:stream_tags=rotate',
+             '-of', 'default=noprint_wrappers=1:nokey=1', video_path],
+            timeout=timeout, check=False,
+        )
+        for value in result.stdout.decode('utf-8', errors='replace').split():
+            try:
+                return int(round(float(value))) % 360
+            except ValueError:
+                continue
+        return 0
+    except ShutdownRequested:
+        raise
+    except Exception:
+        return 0
+
+
 def hw_frames_per_process(pixels):
     """Decoders to open in one ffmpeg process for a video of `pixels` per frame."""
     if pixels is None:
@@ -444,10 +469,14 @@ def hw_extract_frames(video_path, jobs, width, hw, device=None, gpu_scale=False,
                 raise RuntimeError(f"{hw} frame extraction produced no output: {output}")
 
 
-def cuda_extract_frames(video_path, jobs, width, timeout=180):
-    """CUDA decode and GPU scaling (used for sprite frames, where exact pixels do not matter)."""
+def cuda_extract_frames(video_path, jobs, width, timeout=180, gpu_scale=True):
+    """
+    CUDA decode, by default with GPU scaling (used for sprite frames, where exact
+    pixels do not matter). GPU scaling skips ffmpeg's autorotation, so pass
+    gpu_scale=False for videos with a rotation flag.
+    """
     hw_extract_frames(video_path, jobs, width, 'cuda', device=config.cuda_device,
-                      gpu_scale=True, timeout=timeout)
+                      gpu_scale=gpu_scale, timeout=timeout)
 
 
 def cuda_decode_works():

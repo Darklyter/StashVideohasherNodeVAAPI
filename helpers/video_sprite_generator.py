@@ -31,11 +31,26 @@ class VideoSpriteGenerator:
         self.vaapi_device = vaapi_device
         # Hardware decode for frame grabs: 'vaapi', 'cuda' or None (software)
         self.hw_decode = 'vaapi' if self.use_vaapi else ('cuda' if ffmpeg_utils.cuda_decode else None)
+        # Scaling on the GPU skips ffmpeg's autorotation, which would leave phone
+        # videos (landscape frames + a 90/270 degree rotation flag) sideways.
+        # Videos with any rotation flag are decoded on the GPU but scaled on the
+        # CPU. Set in take_screenshots().
+        self.gpu_scale = True
 
     def get_video_duration(self):
         return ffmpeg_utils.probe_duration(self.video_path)
 
     def _frame_command(self, timestamp, output_file, hw_decode):
+        if hw_decode == 'vaapi' and not self.gpu_scale:
+            # GPU decode, frame downloaded and scaled (and autorotated) on the CPU
+            return [
+                self.ffmpeg, '-hwaccel', 'vaapi', '-vaapi_device', self.vaapi_device,
+                '-v', 'error', '-y',
+                '-ss', str(timestamp), '-i', self.video_path,
+                '-frames:v', '1',
+                '-vf', f'scale={self.max_width}:-2',
+                '-c:v', 'png', output_file,
+            ]
         if hw_decode == 'vaapi':
             return [
                 self.ffmpeg, '-hwaccel', 'vaapi', '-hwaccel_output_format', 'vaapi',
@@ -80,6 +95,9 @@ class VideoSpriteGenerator:
         if not duration or duration <= 0:
             raise RuntimeError(f"Invalid video duration ({duration}) for {self.video_path}")
         interval = duration / self.total_shots
+        if self.hw_decode:
+            rotation = ffmpeg_utils.probe_rotation(self.video_path)
+            self.gpu_scale = not rotation
 
         if self.hw_decode == 'cuda':
             # All frames in a few ffmpeg processes (see ffmpeg_utils.cuda_extract_frames)
@@ -87,7 +105,8 @@ class VideoSpriteGenerator:
                       for i in range(self.total_shots)]
             try:
                 ffmpeg_utils.cuda_extract_frames(
-                    self.video_path, [(ts, path) for _, ts, path in frames], self.max_width)
+                    self.video_path, [(ts, path) for _, ts, path in frames], self.max_width,
+                    gpu_scale=self.gpu_scale)
                 return interval, frames
             except Exception:
                 # Codec the GPU cannot decode, or out of GPU memory — use software
