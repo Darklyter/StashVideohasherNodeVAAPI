@@ -273,6 +273,7 @@ With `--once`, a run does one scene batch, plus one image batch in `alternate` m
 - **Workers.** Hashing runs in worker processes: CPU cores − 1 by default, at most one per 1.5 GB of available memory (`image_workers` to set it). Images over 40 MP count as two or more workers while they run, so a gallery of 100 MP photos can't run the machine out of memory.
 - **Same results as Stash.** The phash follows Stash's decoder step for step. Checked against 231 images Stash hashed itself (0.7–108 MP): 230 identical, 1 off by 2 bits. Thumbnails go where Stash looks for them, `<generated>/thumbnails/<md5[0:2]>/<md5[2:4]>/<md5>_640.jpg`, at JPEG quality 70 with metadata stripped, like Stash's own. GIFs and animated WebPs get no thumbnail, as in Stash. Stash doesn't record which WebPs are animated, so each run reads an animated WebP's file again to find out (its phash is stored the first time).
 - **Failures.** An image whose phash fails gets `hashing_error_tag`, and one whose thumbnail fails gets `media_error_tag`. Each goes on the image, not the gallery, so one bad file doesn't flag a whole set.
+- **Disk space.** Thumbnails average about 30 KB, so a library of tens of millions of images needs over a terabyte for them, on the same disk as Stash's other generated files. Before each image batch, and once a minute during one, the node checks the free space where thumbnails go. Below `image_thumbnail_min_free_gb` (default 20 GB) it stops making thumbnails for the rest of the run, says so once, and carries on with phashes. A write that fails because the disk is full stops thumbnails the same way, and the image is not error-tagged.
 
 `image_fast_decode = True` hashes JPEGs from a 1/8-size decode: about 25 times faster on large photos, but about 1 in 10 hashes then differ from Stash's by 2–4 bits. That's fine for finding duplicates, but those hashes aren't identical to Stash's.
 
@@ -420,6 +421,7 @@ Files go to `{marker_path}/markers/{oshash}/{seconds}.{mp4,webp,jpg}`, where `{s
 | `image_workers` | `None` | Worker processes; `None` = CPU cores − 1, at most one per 1.5 GB of available memory |
 | `image_fast_decode` | `False` | JPEG phash from a 1/8-size decode: much faster, about 1 in 10 hashes 2–4 bits off Stash's |
 | `image_thumbnail_path` | `<generated>/thumbnails` | Stash's thumbnails folder; defaults to `thumbnails/` beside `preview_path` |
+| `image_thumbnail_min_free_gb` | `20` | Stop thumbnails for the rest of the run when that disk has less free space than this (0 = no check); phashes continue |
 
 </details>
 

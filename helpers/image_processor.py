@@ -15,6 +15,7 @@
 # (a 100 MP image takes 3 of the pool's slots).
 
 import os
+import shutil
 import time
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor, FIRST_COMPLETED, wait as wait_futures
@@ -54,6 +55,19 @@ def worker_count():
     if memory:
         workers = max(1, min(workers, memory[0] // MEMORY_PER_WORKER_MB))
     return workers
+
+
+FREE_SPACE_CHECK_SECONDS = 60
+
+
+def free_gb(path):
+    """Free space in GB on the filesystem holding `path` (or its nearest existing parent)."""
+    while not os.path.exists(path):
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+    return shutil.disk_usage(path).free / 1024 ** 3
 
 
 def job_payload(job):
@@ -109,6 +123,8 @@ class ImageWork:
         self._executor = None
         self._executor_factory = executor_factory
         self._stale_checked = False
+        self._space_checked_at = None
+        self._pending = None         # (unit, job) not yet sent to a worker, while a batch runs
         self.capacity = worker_count()
 
     # ── pool ──────────────────────────────────
@@ -136,6 +152,8 @@ class ImageWork:
         pass over the library is finished. Stash errors while looking for work
         are raised (the caller backs off); the scan then restarts at a new place.
         """
+        if self.thumb_root:
+            self._thumbs_have_room(force=True)
         if self.exhausted:
             return False
         if not self._stale_checked:
@@ -201,6 +219,7 @@ class ImageWork:
         print(f"[{_now()}] 📦 Image batch: {len(units)} galler{'y' if len(units) == 1 else 'ies'}/groups, "
               f"{total} image file(s), {self.capacity} worker process(es)")
         pending = deque((unit, job) for unit in units for job in unit.jobs)
+        self._pending, self._units = pending, units
         running = {}
         in_use = 0
         if config.verbose:
@@ -208,8 +227,11 @@ class ImageWork:
             self._bar = tqdm(total=total, desc="🖼️ Images", unit="img", dynamic_ncols=True, leave=True)
         try:
             while (pending or running) and not shutdown_event.is_set():
+                if self.thumb_root:
+                    self._thumbs_have_room()
                 while pending and (not running or in_use + self._slots(pending[0][1]) <= self.capacity):
                     unit, job = pending.popleft()
+                    job["sent"] = True
                     if unit.started is None:
                         unit.started = time.monotonic()
                         self._say(f"[{_now()}] ▶️ {unit.label()}"
@@ -226,7 +248,10 @@ class ImageWork:
                 for future in done:
                     unit, job = running.pop(future)
                     in_use -= self._slots(job)
-                    unit.results.append(self._result(future, job))
+                    result = self._result(future, job)
+                    unit.results.append(result)
+                    if result.get("thumb") == "no-space" and self.thumb_root:
+                        self._stop_thumbnails(f"the disk holding {self.thumb_root} is full")
                     if self._bar is not None:
                         self._bar.update(1)
                         self._bar.set_postfix_str(f"{unit.label()} {len(unit.results)}/{len(unit.jobs)}")
@@ -245,7 +270,57 @@ class ImageWork:
             if self._bar is not None:
                 self._bar.close()
                 self._bar = None
+            self._pending = self._units = None
             print(image_stats.get_summary())
+
+    # ── free space for thumbnails ─────────────
+    def _thumbs_have_room(self, force=False):
+        """
+        Check free space where thumbnails go, at most once a minute (or now, with
+        force). Below image_thumbnail_min_free_gb, thumbnails stop for this run.
+        """
+        now = time.monotonic()
+        if not force and self._space_checked_at is not None and now - self._space_checked_at < FREE_SPACE_CHECK_SECONDS:
+            return True
+        self._space_checked_at = now
+        limit = config.image_thumbnail_min_free_gb or 0
+        if limit <= 0:
+            return True
+        try:
+            free = free_gb(self.thumb_root)
+        except OSError as e:
+            print(f"⚠️ Could not check free space for {self.thumb_root}: {e}")
+            return True
+        if free >= limit:
+            return True
+        self._stop_thumbnails(f"only {free:.1f} GB is free for {self.thumb_root} "
+                              f"(image_thumbnail_min_free_gb = {limit})")
+        return False
+
+    def _stop_thumbnails(self, reason):
+        """No more thumbnails this run; phashes carry on. Nothing is error-tagged for it."""
+        self.thumb_root = None
+        self._say(f"[{_now()}] ⚠️ Image thumbnails stopped for this run: {reason}."
+                  + (" Image phashes continue." if self.want_phash else ""))
+        # The scan was looking for thumbnail work too: start a phash-only scan
+        self.units = None
+        if not self.want_phash:
+            self.exhausted = True
+        if self._pending is None:
+            return
+        # Jobs not yet sent lose their thumbnail; those left with nothing to do are dropped
+        for _, job in self._pending:
+            job["thumb_path"] = None
+        kept = [(u, j) for u, j in self._pending if j["phash"]]
+        self._pending.clear()
+        self._pending.extend(kept)
+        for unit in self._units:
+            unit.jobs = [j for j in unit.jobs if j.get("sent") or j["phash"]]
+            if not unit.finished and unit.remaining == 0:
+                self._finish(unit)
+        if self._bar is not None:
+            self._bar.total = sum(len(u.jobs) for u in self._units)
+            self._bar.refresh()
 
     def _say(self, message):
         """Print without breaking the progress bar (--verbose)."""

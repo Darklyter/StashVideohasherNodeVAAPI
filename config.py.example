@@ -250,6 +250,10 @@ image_workers    = None
 # JPEG phash from a 1/8-size decode: ~25x faster on large images, but about 1 in 10
 # hashes then differ from Stash's by 2-4 bits (fine for duplicate search, not exact)
 image_fast_decode = False
+# Stop making thumbnails for the rest of the run when the thumbnail folder's disk has less
+# than this many GB free (checked before each batch and once a minute). Phashes carry on
+# and nothing is error-tagged. A full disk stops them the same way. 0 = no check.
+image_thumbnail_min_free_gb = 20
 
 
 # ══════════════════════════════════════════════════════════════════════════════

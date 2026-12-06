@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
 
@@ -488,6 +489,86 @@ class TestImageWork(unittest.TestCase):
             self._run(lambda n: ThreadPoolExecutor(n), verbose=True)
         self.assertEqual(update.call_count, 2)                  # one tick per image file
         self.assertIn("▶️ Gallery 7 (set.zip)", self.out.getvalue())
+
+    def _batch(self, free=1000.0, write_error=None, verbose=False):
+        """One batch of the two-image gallery with patched free space; returns (work, mocks)."""
+        import contextlib
+        self.out = io.StringIO()
+        work = image_processor.ImageWork(executor_factory=lambda n: ThreadPoolExecutor(n))
+        writes = []
+
+        def write(path, data):
+            if write_error:
+                raise write_error
+            writes.append(path)
+
+        with patch.object(image_discovery, "max_image_id", return_value=2), \
+             patch.object(image_discovery, "_find_images",
+                          side_effect=lambda f, ff: self.images if ("galleries" in f or f["id"]["modifier"] == "GREATER_THAN") else []), \
+             patch.object(image_processor, "claim_gallery", return_value=True), \
+             patch.object(image_processor, "release_gallery") as release, \
+             patch.object(image_processor, "set_phashes") as stored, \
+             patch.object(image_processor, "tag_images_error") as tagged, \
+             patch.object(image_processor, "free_gb", return_value=free), \
+             patch.object(image_hash, "write_atomic", side_effect=write), \
+             patch.object(config, "verbose", verbose), \
+             patch("builtins.print", side_effect=lambda *a, **k: self.out.write(" ".join(map(str, a)) + "\n")), \
+             contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(io.StringIO()), \
+             patch("random.randint", return_value=1):
+            worked = work.run_batch()
+            work.close()
+        return work, worked, writes, stored, tagged, release
+
+    def test_low_space_stops_thumbnails_before_the_batch(self):
+        with patch.object(config, "image_thumbnail_min_free_gb", 20):
+            work, worked, writes, stored, tagged, _ = self._batch(free=5.0)
+        self.assertTrue(worked)
+        self.assertEqual(writes, [])                               # no thumbnail written
+        self.assertIsNone(work.thumb_root)
+        self.assertEqual([p[0] for p in stored.call_args.args[0]], ["f1"])   # phashes still stored
+        self.assertIn("Image thumbnails stopped for this run: only 5.0 GB is free", self.out.getvalue())
+        failures = tagged.call_args.args[0] if tagged.call_args else []
+        self.assertNotIn(103, [f[1] for f in failures])            # no media error tags
+
+    def test_low_space_with_thumbnails_only_ends_image_work(self):
+        with patch.object(config, "image_thumbnail_min_free_gb", 20), \
+             patch.object(config, "generate_image_phash", False):
+            work, worked, writes, *_ = self._batch(free=5.0)
+        self.assertFalse(worked)
+        self.assertTrue(work.exhausted)
+        self.assertEqual(writes, [])
+
+    def test_zero_limit_and_enough_space_change_nothing(self):
+        for limit, free in ((0, 0.1), (20, 500.0)):
+            with patch.object(config, "image_thumbnail_min_free_gb", limit):
+                work, worked, writes, *_ = self._batch(free=free)
+            self.assertEqual(len(writes), 1, (limit, free))        # 001.jpg; 002.jpg is broken
+            self.assertIsNotNone(work.thumb_root)
+
+    def test_full_disk_is_not_an_image_error(self):
+        import errno
+        with patch.object(config, "image_thumbnail_min_free_gb", 0), \
+             patch.object(config, "image_workers", 1):
+            work, worked, writes, stored, tagged, release = self._batch(
+                write_error=OSError(errno.ENOSPC, "No space left on device"))
+        self.assertIsNone(work.thumb_root)
+        self.assertIn("is full", self.out.getvalue())
+        failures = tagged.call_args.args[0] if tagged.call_args else []
+        self.assertEqual([(f[0], f[1]) for f in failures], [("2", 102)])   # only the broken file's phash
+        release.assert_called_once_with("7")
+
+    def test_dropping_jobs_mid_batch_closes_their_gallery(self):
+        work = image_processor.ImageWork(executor_factory=lambda n: ThreadPoolExecutor(n))
+        unit = image_processor._Unit("gallery", "7", [
+            {"image_id": "1", "file_id": "f1", "phash": False, "thumb_path": "/t/1.jpg", "sent": True},
+            {"image_id": "2", "file_id": "f2", "phash": False, "thumb_path": "/t/2.jpg"}])
+        unit.results.append({"image_id": "1", "file_id": "f1", "thumb": "written"})
+        work._pending, work._units = deque([(unit, unit.jobs[1])]), [unit]
+        with patch.object(work, "_finish") as finish, patch("builtins.print"):
+            work._stop_thumbnails("test")
+        self.assertEqual(len(unit.jobs), 1)
+        self.assertEqual(list(work._pending), [])
+        finish.assert_called_once_with(unit)
 
     def test_real_worker_processes(self):
         # the spawn pool really runs image_hash.process_image in child processes

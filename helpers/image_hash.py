@@ -28,6 +28,7 @@
 # EXIF rotation applied) or ffmpeg. GIFs and animated WebPs get none. Stash only
 # checks that the file exists, so this writes the same name and size with Pillow.
 
+import errno
 import io
 import math
 import os
@@ -347,7 +348,8 @@ def process_image(job):
     phash (bool), thumb_path (str or None), fast (bool), dry_run (bool: make the
     thumbnail but do not write it).
     Returns a dict: image_id, file_id, phash, phash_error, thumb ('written' / 'exists' /
-    'skipped' / 'dry-run' / None), thumb_error, seconds. Never raises.
+    'skipped' / 'dry-run' / 'no-space' / None), thumb_error, seconds. Never raises.
+    'no-space': the disk (or quota) is full, which is not the image's fault.
     """
     start = time.monotonic()
     result = {"image_id": job["image_id"], "file_id": job["file_id"], "phash": None,
@@ -382,6 +384,11 @@ def process_image(job):
                 result["thumb"] = "written"
         except NotForThumbnail:
             result["thumb"] = "skipped"
+        except OSError as e:
+            if e.errno in (errno.ENOSPC, errno.EDQUOT):
+                result["thumb"] = "no-space"
+            else:
+                result["thumb_error"] = f"{type(e).__name__}: {e}"
         except Exception as e:
             result["thumb_error"] = f"{type(e).__name__}: {e}"
 

@@ -68,7 +68,8 @@ DEFAULTS = {
     "image_paths": [],                   # only images under these Stash path prefixes ([] = all)
     "image_batch_size": 20,              # galleries (or loose-image folders) per image batch
     "image_workers": None,               # image worker processes; None = CPU cores - 1, limited by memory
-    "image_fast_decode": False,          # JPEG phash from a 1/8-size decode: much faster, ~10% differ by 2-4 bits
+    "image_fast_decode": False,
+    "image_thumbnail_min_free_gb": 20,   # stop thumbnails for the run below this much free space (0 = no check)          # JPEG phash from a 1/8-size decode: much faster, ~10% differ by 2-4 bits
 }
 
 REQUIRED = (
