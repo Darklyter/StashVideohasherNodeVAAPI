@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes how phashvaapi 1.5.0 works, for developers who want to understand or change the code. For installation and day-to-day use see README.md; for release history see CHANGELOG.md.
+This document describes how phashvaapi works (as of 1.5.1), for developers who want to understand or change the code. For installation and day-to-day use see README.md; for release history see CHANGELOG.md.
 
 ## Contents
 
@@ -54,7 +54,7 @@ Both modes feed batches of work items into the same thread-pool runner, and ever
 
 1. **Config defaults.** Importing `helpers/config_defaults.py` fills every optional setting that `config.py` does not define from `DEFAULTS` (values match `config.py.example`, except `ffmpeg`/`ffprobe`, taken from `PATH`, and `translations`, empty), so an old `config.py` keeps working after an update. `marker_path` defaults to the parent directory of `preview_path`. If a setting from `REQUIRED` is missing (`stash_host`, `hashing_tag`, `hashing_error_tag`, `cover_error_tag`, `sprite_path`, `preview_path`) the run exits with 1.
 2. **GPU resolution** (see [Hardware acceleration](#encoder-resolution-at-startup)).
-3. **Utility commands**, each of which exits afterwards:
+3. **Utility commands**, each of which exits afterwards. A Stash error in `--status` or the clear commands prints one line and exits 1 (`_stash_command`):
    - `--health-check`: run the health check, exit 0 or 1.
    - `--clear-error-tags`: remove every error tag from scenes that pass `excluded_paths`/`--filemask`.
    - `--status`: read-only report of the cluster: scenes waiting for a phash, scenes in process with the age of the oldest claim (and how many are older than `stale_claim_hours`), and a count per error tag.
@@ -73,7 +73,7 @@ Both modes feed batches of work items into the same thread-pool runner, and ever
 | Stash Tags | `check_tags()`: each tag id set, all distinct, each known to Stash (`findTag`) |
 | PHash Backend | binary exists and is executable, or numpy/scipy import for the internal backend |
 | FFmpeg/FFprobe | `-version` of both |
-| Output Paths | sprite/preview/marker paths exist and are writable, for each `generate_*` that is on |
+| Output Paths | sprite/preview/marker paths exist and are writable: for a standalone run, those of the modes being run; otherwise those whose `generate_*` is on |
 | Temp Directory | a file can be written in this process's temp directory |
 | VAAPI Device / VAAPI Encoding | only when VAAPI is in use: device readable/writable, and a real 1-second `h264_vaapi` test encode |
 | NVENC Encoding | only when NVENC is configured and VAAPI is not in use: a real `h264_nvenc` test encode |
@@ -320,7 +320,7 @@ Outputs live in `{marker_path}/markers/{oshash}/` and are named after the marker
 
 **Decoder choice:** VAAPI when a device is passed, else CUDA when `ffmpeg_utils.cuda_decode` is on, else software. `hw`/`device` override this (`hw='cpu'` forces software); `tools/phash_compare.py` uses that. GPU frames go through `hw_extract_frames()` (batched as for sprites). By default (`phash_gpu_scale = False`) frames are decoded on the GPU but scaled on the CPU, which gives the same pixels as a software grab; `phash_gpu_scale = True` scales on the GPU, which is faster but can change a few bits. Rotated videos always use CPU scaling.
 
-**Fallbacks:** any GPU error (codec not supported, several video streams, out of memory) makes that file use software decode. The first failure is printed (all of them with `--verbose`). After 5 GPU failures in a row the GPU is not used for phashes for the rest of the run; a success resets the count.
+**Fallbacks:** any GPU error (codec not supported, out of memory) makes that file use software decode. The first failure is printed (all of them with `--verbose`). After 5 GPU failures in a row the GPU is not used for phashes for the rest of the run; a success resets the count. Files with several video streams (or cover art first) raise `NotSingleVideoStream` before the GPU is tried: they use software decode and neither count as a failure nor reset the count.
 
 ## Stash client
 
@@ -367,7 +367,11 @@ The random page keeps the chance of two nodes choosing the same scene low, the a
 
 ### Stale-claim recovery
 
-A node that crashes, loses power or is force-quit leaves `hashing_tag` on its scenes. At the start of every run (both modes) `release_stale_claims()` removes claims older than `stale_claim_hours` (default 6; 0 disables). The claim's age is taken from the scene's `updated_at`, since claiming updates the scene; later updates only make a claim look newer, which errs on the safe side. `--status` shows the number of claims and the oldest one; `--clear-hashing-tags` releases all of them immediately.
+A node that crashes, loses power or is force-quit leaves `hashing_tag` on its scenes. At the start of every run (both modes) `release_stale_claims()` removes claims older than `stale_claim_hours` (default 6; 0 disables). The claim's age is taken from the scene's `updated_at`, since claiming updates the scene; later updates only make a claim look newer, which errs on the safe side.
+
+So that a long job is not mistaken for an abandoned one, a node refreshes its own claims while it works. `claim_scene()` records each claim in `_held_claims`, and `release_scene()` and `tag_scene_error()` remove it. A daemon heartbeat thread checks every minute and re-applies every claim older than `stale_claim_hours / 4` (90 minutes by default) with one bulk REMOVE and one bulk ADD of `hashing_tag`. Both are real changes, so Stash bumps `updated_at`. The lock is held across those two requests, so a claim released in the meantime is never re-added. A failed refresh is retried on the next tick. There is no heartbeat in a dry run or when `stale_claim_hours` is 0.
+
+`--status` shows the number of claims and the oldest one; `--clear-hashing-tags` releases all of them immediately.
 
 ## Error handling and logging
 
@@ -468,3 +472,4 @@ Every module imports `config`, so a `config.py` must be importable: each test fi
 | `test_scan_fixes.py` | dry run, CLI overrides, path translation, filemask regex, `run()` wrapper, `atomic_output`, short-video plan |
 | `test_enhancements.py` | stale claims, `--clear-hashing-tags` confirmation, `--status`, run totals and exit code, batched VAAPI sprite frames, fast seek |
 | `test_statistics.py` | batch and run statistics |
+| `test_followups.py` | multi-stream files vs. the GPU failure limit, utility commands with Stash down, health check of standalone outputs, claim heartbeat |

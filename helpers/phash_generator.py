@@ -217,6 +217,10 @@ def _build_sprite(video_path, duration, hw=None, device=None, gpu_scale=False):
             _gpu_result(hw, None)
         except ffmpeg_utils.ShutdownRequested:
             raise
+        except ffmpeg_utils.NotSingleVideoStream:
+            # Not a GPU problem: the GPU path is never tried for these files, so
+            # they neither count towards GPU_FAILURE_LIMIT nor reset the count
+            frames = []
         except Exception as e:
             # Codec the GPU cannot decode, several video streams, out of GPU
             # memory... — use software for this file

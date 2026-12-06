@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.1] - 2026-12-06
+
+### Fixed
+- **Long jobs lost their claim** - Stale-claim recovery judges a claim by the scene's last update, so a scene that took longer than `stale_claim_hours` could be released by another node and processed twice. A node now refreshes its own claims every `stale_claim_hours / 4` while it works
+- **Multi-stream files switched GPU phashing off** - Files with several video streams are hashed in software by design, but they counted as GPU failures, and five in a row turned GPU decode off for the rest of the run. They no longer count
+- **Tracebacks from utility commands** - `--status`, `--clear-error-tags` and `--clear-hashing-tags` print a one-line error and exit 1 when Stash fails
+- **Health check for standalone modes** - The output folder of each standalone mode being run is checked, even when its `generate_*` setting is off
+- **Tests could touch a live Stash** - On a node the tests import its real `config.py`; `tests/conftest.py` now points it at a closed port, and the tests that called the stale-claim release mock it
+
 ## [1.5.0] - 2026-12-06
 
 ### Added
@@ -268,6 +277,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Version History
 
+- **v1.5.1** - Claim heartbeat for long jobs, multi-stream files no longer switch GPU phashing off, clean errors from utility commands, health check for standalone outputs, test isolation from a live Stash
 - **v1.5.0** - Stale-claim recovery, `--status`, run totals and exit codes, `media_error_tag`, Stash outage handling, CUDA and GPU decode for frames, previews and markers, low-memory brake, defaults for older `config.py`, fixes for multi-file scenes and rotated videos
 - **v1.4.0** - `--dry-run` really read-only, Ctrl+C handling, atomic output files, filters applied in the Stash query, aspect ratio preserved in sprites and previews, per-process temp dirs, `max_ffmpeg_procs`
 - **v1.3.0** - Pure-Python phash backend, paginated discovery, `--version`/`--clear-hashing-tags` flags, excluded_paths in all discovery modules, configurable error log, test suite (53 tests), bug fixes: VAAPI None crash, PIL file leak, silent ffmpeg errors, oshash validation, standalone-markers flag, count query optimization

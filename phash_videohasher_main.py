@@ -460,6 +460,47 @@ def show_status():
     return 0
 
 
+def _stash_command(command):
+    """Run a utility command that talks to Stash; a Stash error gives a message and exit 1, not a traceback."""
+    try:
+        return command()
+    except Exception as e:
+        print(f"❌ Stash request failed ({config.stash_host}:{config.stash_port}): {e}")
+        return 1
+
+
+def _clear_error_tags_command():
+    print("🏷️  Fetching scenes with error tags...")
+    error_scenes = get_error_scenes()
+    if not error_scenes:
+        print("✅ No scenes with error tags found.")
+        return 0
+    scene_ids = [s['id'] for s in error_scenes]
+    print(f"🏷️  Clearing error tags from {len(scene_ids)} scenes...")
+    clear_error_tags(scene_ids)
+    print(f"✅ Cleared error tags from {len(scene_ids)} scenes.")
+    return 0
+
+
+def _clear_hashing_tags_command():
+    print("🏷️  Fetching scenes with stuck in-process tags...")
+    hashing_scenes = get_hashing_scenes()
+    if not hashing_scenes:
+        print("✅ No scenes with stuck hashing tags found.")
+        return 0
+    scene_ids = [s['id'] for s in hashing_scenes]
+    print(f"⚠️ This releases ALL {len(scene_ids)} in-process claims, including scenes other nodes "
+          f"are working on right now. Claims older than {config.stale_claim_hours}h are released "
+          f"automatically at the start of every run.")
+    if sys.stdin.isatty() and input("Type 'yes' to continue: ").strip().lower() != "yes":
+        print("Cancelled.")
+        return 1
+    print(f"🏷️  Clearing hashing tag from {len(scene_ids)} scenes...")
+    clear_hashing_tags(scene_ids)
+    print(f"✅ Cleared hashing tag from {len(scene_ids)} scenes.")
+    return 0
+
+
 def _release_stale_claims():
     """Release claims left by crashed nodes; a Stash error here must not stop the run."""
     try:
@@ -588,7 +629,7 @@ Other useful options:
         formatter_class=argparse.RawDescriptionHelpFormatter
     )
 
-    parser.add_argument("--version", action="version", version="%(prog)s 1.5.0")
+    parser.add_argument("--version", action="version", version="%(prog)s 1.5.1")
 
     # Basic options
     basic = parser.add_argument_group('Basic Options')
@@ -743,37 +784,13 @@ def _run(args):
         return 0 if passed else 1
 
     if args.clear_error_tags:
-        print("🏷️  Fetching scenes with error tags...")
-        error_scenes = get_error_scenes()
-        if not error_scenes:
-            print("✅ No scenes with error tags found.")
-            return 0
-        scene_ids = [s['id'] for s in error_scenes]
-        print(f"🏷️  Clearing error tags from {len(scene_ids)} scenes...")
-        clear_error_tags(scene_ids)
-        print(f"✅ Cleared error tags from {len(scene_ids)} scenes.")
-        return 0
+        return _stash_command(_clear_error_tags_command)
 
     if args.status:
-        return show_status()
+        return _stash_command(show_status)
 
     if args.clear_hashing_tags:
-        print("🏷️  Fetching scenes with stuck in-process tags...")
-        hashing_scenes = get_hashing_scenes()
-        if not hashing_scenes:
-            print("✅ No scenes with stuck hashing tags found.")
-            return 0
-        scene_ids = [s['id'] for s in hashing_scenes]
-        print(f"⚠️ This releases ALL {len(scene_ids)} in-process claims, including scenes other nodes "
-              f"are working on right now. Claims older than {config.stale_claim_hours}h are released "
-              f"automatically at the start of every run.")
-        if sys.stdin.isatty() and input("Type 'yes' to continue: ").strip().lower() != "yes":
-            print("Cancelled.")
-            return 1
-        print(f"🏷️  Clearing hashing tag from {len(scene_ids)} scenes...")
-        clear_hashing_tags(scene_ids)
-        print(f"✅ Cleared hashing tag from {len(scene_ids)} scenes.")
-        return 0
+        return _stash_command(_clear_hashing_tags_command)
 
     # A dry run skips the health check, but wrong tag ids would still make every
     # claim fail, so check them in any case
@@ -787,14 +804,23 @@ def _run(args):
                 print(f"❌ {problem}")
             return 1
 
-    # Run health checks before processing (unless disabled)
+    standalone = args.standalone_sprites or args.standalone_previews or args.standalone_markers
+
+    # Run health checks before processing (unless disabled), including the
+    # output folders of the media this run writes
     if not config.dry_run:
-        passed, results = run_health_check(vaapi_device if vaapi_supported else None)
+        if standalone:
+            media = {name for name, on in (("sprite", args.standalone_sprites),
+                                           ("preview", args.standalone_previews),
+                                           ("marker", args.standalone_markers)) if on}
+        else:
+            media = None    # what the generate_* settings enable
+        passed, results = run_health_check(vaapi_device if vaapi_supported else None, media=media)
         if not passed:
             print("❌ Health checks failed. Aborting. Use --health-check to diagnose.")
             return 1
 
-    if args.standalone_sprites or args.standalone_previews or args.standalone_markers:
+    if standalone:
         return run_standalone(args, vaapi_supported, vaapi_device)
     return run_scenes(args, vaapi_supported, vaapi_device)
 

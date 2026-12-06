@@ -4,6 +4,7 @@ import os
 import random
 import re
 import threading
+import time
 from datetime import datetime
 
 import config
@@ -331,6 +332,7 @@ def iter_scenes_with_files(page_size=100):
 # ─────────────────────────────────────────────
 def tag_scene_error(scene_id, error_tag, error_msg=None):
     mark_failed_this_run(scene_id)
+    _drop_claim(scene_id)    # the hashing tag is removed below
     if config.dry_run:
         print(f"[DRY RUN] Would tag scene {scene_id} with error tag {error_tag}")
         return
@@ -357,6 +359,63 @@ def claim_scene(scene_id):
         print(f"[DRY RUN] Would claim scene {scene_id}")
         return
     stash.update_scenes({"ids": [scene_id], "tag_ids": {"ids": config.hashing_tag, "mode": "ADD"}})
+    _hold_claim(scene_id)
+
+# Claims this process holds are refreshed while the work runs. Stale-claim
+# recovery judges a claim by the scene's updated_at, so a scene that took longer
+# than stale_claim_hours would otherwise look abandoned and be released by the
+# next node that starts. A heartbeat thread re-applies each claim older than
+# stale_claim_hours / 4. It removes and re-adds the tag: each is a real change,
+# so Stash bumps updated_at (verified for tag add and remove). The lock is held
+# across those requests, so a claim released meanwhile is never re-added.
+HEARTBEAT_CHECK_SECONDS = 60
+_held_claims = {}            # scene id -> time.monotonic() of the claim or its last refresh
+_held_claims_lock = threading.Lock()
+_heartbeat_thread = None
+
+def _claim_refresh_seconds():
+    hours = getattr(config, "stale_claim_hours", 0) or 0
+    return hours * 3600 / 4 if hours > 0 else None
+
+def _hold_claim(scene_id):
+    global _heartbeat_thread
+    if _claim_refresh_seconds() is None:
+        return    # stale-claim recovery is off, so claims never look stale
+    with _held_claims_lock:
+        _held_claims[str(scene_id)] = time.monotonic()
+        if _heartbeat_thread is None or not _heartbeat_thread.is_alive():
+            _heartbeat_thread = threading.Thread(target=_heartbeat_loop, name="claim-heartbeat", daemon=True)
+            _heartbeat_thread.start()
+
+def _drop_claim(scene_id):
+    with _held_claims_lock:
+        _held_claims.pop(str(scene_id), None)
+
+def refresh_held_claims(now=None):
+    """Re-apply this process's claims that are due. Returns the refreshed scene ids."""
+    interval = _claim_refresh_seconds()
+    if interval is None or config.dry_run:
+        return []
+    now = time.monotonic() if now is None else now
+    with _held_claims_lock:
+        due = [sid for sid, since in _held_claims.items() if now - since >= interval]
+        if not due:
+            return []
+        stash.update_scenes({"ids": due, "tag_ids": {"ids": config.hashing_tag, "mode": "REMOVE"}})
+        stash.update_scenes({"ids": due, "tag_ids": {"ids": config.hashing_tag, "mode": "ADD"}})
+        for sid in due:
+            _held_claims[sid] = now
+    return due
+
+def _heartbeat_loop():
+    from helpers import ffmpeg_utils
+    while not ffmpeg_utils.shutdown_event.wait(HEARTBEAT_CHECK_SECONDS):
+        try:
+            refreshed = refresh_held_claims()
+            if refreshed and config.verbose:
+                print(f"🔒 Refreshed in-process claim on {len(refreshed)} long-running scene(s)")
+        except Exception as e:
+            print(f"⚠️ Could not refresh in-process claims (will retry): {e}")
 
 # Claims taken by the standalone modes. Several workers of this process can work
 # on one scene at once (its markers), so claims are counted: the first worker
@@ -395,6 +454,7 @@ def release_work(scene_id):
             print(f"⚠️ Could not release scene {scene_id}: {e} (stale claims are recovered automatically)")
 
 def release_scene(scene_id):
+    _drop_claim(scene_id)
     if config.dry_run:
         print(f"[DRY RUN] Would release scene {scene_id}")
         return

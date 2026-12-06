@@ -122,7 +122,7 @@ It checks:
 - the Stash connection and tag IDs
 - the phash backend
 - ffmpeg and ffprobe
-- that the output folder of each enabled media type is writable
+- that the output folder of each media type the run makes is writable (for standalone modes, the folders of those modes)
 - the temp folder
 - a real test encode on your GPU encoder
 
@@ -143,7 +143,7 @@ Pick one with `phash_backend` in `config.py`.
 
 **Binary setup:** download it to `bin/videohashes-linux` (Linux) or `bin\videohashes-windows.exe` (Windows), or set `binary` to its path. On Linux, make it executable with `chmod +x bin/videohashes-linux`.
 
-**Internal backend on a GPU:** the GPU decodes frames and the CPU scales them, which gives the same pixels as the binary. With `phash_gpu_scale = True` the GPU scales them as well. That is faster, but hashes can differ by a few bits. Rotated (phone) videos are always scaled on the CPU. After 5 GPU failures in a row, the rest of the run hashes in software.
+**Internal backend on a GPU:** the GPU decodes frames and the CPU scales them, which gives the same pixels as the binary. With `phash_gpu_scale = True` the GPU scales them as well. That is faster, but hashes can differ by a few bits. Rotated (phone) videos are always scaled on the CPU. After 5 GPU failures in a row, the rest of the run hashes in software. Files with several video streams are hashed in software and don't count as failures.
 
 ---
 
@@ -240,7 +240,7 @@ Start the script on as many machines as you like, all pointing at the same Stash
 
 Two nodes can still grab the same scene in a very small window, but the random pages make that rare.
 
-**Stale claims.** A node that dies (power loss, `kill -9`) leaves its scenes tagged "In Process". At startup, every node releases claims older than `stale_claim_hours` (default 6 hours, judged by the scene's last update in Stash). Set it to `0` to turn this off and release claims by hand with `--clear-hashing-tags`.
+**Stale claims.** A node that dies (power loss, `kill -9`) leaves its scenes tagged "In Process". At startup, every node releases claims older than `stale_claim_hours` (default 6 hours, judged by the scene's last update in Stash). A node that is still working refreshes its own claims every 90 minutes, so a long job is never mistaken for an abandoned one. Set it to `0` to turn this off and release claims by hand with `--clear-hashing-tags`.
 
 **If Stash goes away.** Requests time out instead of hanging. Temporary errors, including "database is locked", are retried. Between batches the node waits (10 s, doubling up to 5 min) and tries again. After 10 failures in a row it gives up with exit code 1.
 

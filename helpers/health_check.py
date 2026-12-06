@@ -52,17 +52,24 @@ def check_ffmpeg_available():
     except (subprocess.CalledProcessError, FileNotFoundError) as e:
         return False, f"FFmpeg/FFprobe not available: {e}"
 
-def check_output_paths():
-    """Verify output paths are writable"""
+def check_output_paths(media=None):
+    """
+    Verify output paths are writable. `media` is the set of outputs this run
+    writes ('sprite', 'preview', 'marker'); None = what the generate_* settings enable.
+    """
+    if media is None:
+        media = {name for name, on in (("sprite", config.generate_sprite),
+                                       ("preview", config.generate_preview),
+                                       ("marker", config.generate_markers)) if on}
     paths_to_check = []
 
-    if config.generate_sprite:
+    if "sprite" in media:
         paths_to_check.append(("Sprite path", config.sprite_path))
 
-    if config.generate_preview:
+    if "preview" in media:
         paths_to_check.append(("Preview path", config.preview_path))
 
-    if config.generate_markers:
+    if "marker" in media:
         paths_to_check.append(("Marker path", config.marker_path))
 
     for name, path in paths_to_check:
@@ -156,14 +163,14 @@ def check_temp_directory():
     except Exception as e:
         return False, f"Cannot write to temp directory: {e}"
 
-def run_health_check(vaapi_device=None):
-    """Run all health checks and return results"""
+def run_health_check(vaapi_device=None, media=None):
+    """Run all health checks and return results. `media`: see check_output_paths."""
     checks = [
         ("Stash API Connection", check_stash_connection),
         ("Stash Tags", check_stash_tags),
         ("PHash Backend", check_phash_backend),
         ("FFmpeg/FFprobe", check_ffmpeg_available),
-        ("Output Paths", check_output_paths),
+        ("Output Paths", lambda: check_output_paths(media)),
         ("Temp Directory", check_temp_directory),
     ]
 

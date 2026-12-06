@@ -335,6 +335,10 @@ def probe_video_duration(video_path, timeout=60):
     return container
 
 
+class NotSingleVideoStream(RuntimeError):
+    """The file has several video streams (or cover art first): GPU frame grabs are not used for it."""
+
+
 def single_video_stream(video_path, timeout=60):
     """
     True when the file has exactly one video stream that is not attached cover
@@ -542,7 +546,7 @@ def hw_extract_frames(video_path, jobs, width, hw, device=None, gpu_scale=False,
     # software path and Stash's binary do). That is only certain for files with
     # a single real video stream; otherwise let the caller fall back to software.
     if not single_video_stream(video_path):
-        raise RuntimeError("several video streams (or cover art first): using software decode")
+        raise NotSingleVideoStream("several video streams (or cover art first): using software decode")
 
     per_process = hw_frames_per_process(probe_frame_pixels(video_path))
     for start in range(0, len(jobs), per_process):
