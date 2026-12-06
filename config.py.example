@@ -37,6 +37,10 @@ ffprobe = r"c:\path\to\ffprobe.exe" if windows else "/usr/bin/ffprobe"
 # ─────────────────────────────────────────────
 # Output Paths
 # ─────────────────────────────────────────────
+# Stash's generated folders, as seen from this machine. sprite_path and preview_path are the
+# vtt/ and screenshots/ folders themselves; marker_path is the generated folder above them
+# (marker media go to <marker_path>/markers/<oshash>/). marker_path is optional and defaults
+# to the folder above preview_path.
 sprite_path  = r"Y:/stash/generated/vtt"         if windows else "/mnt/stash/generated/vtt"
 preview_path = r"Y:/stash/generated/screenshots" if windows else "/mnt/stash/generated/screenshots"
 marker_path  = r"Y:/stash/generated"             if windows else "/mnt/stash/generated"
@@ -70,6 +74,8 @@ stale_claim_hours = 6
 # Map paths as Stash sees them to paths on this machine.
 # Add one entry per mount point that differs between Stash and this node.
 # 'orig' is the path prefix in Stash; 'local' is the equivalent path here.
+# Only prefixes are translated. Several entries with the same 'orig' are tried in order;
+# the first whose file exists wins.
 translations = (
     [
         {'orig': '/mnt/storage/', 'local': 'S:/'},  # Windows example
@@ -81,30 +87,34 @@ translations = (
 # ─────────────────────────────────────────────
 # Processing Settings
 # ─────────────────────────────────────────────
-per_page    = 25     # --batch-size:   Number of scenes to process per run
+per_page    = 25     # --batch-size:   Number of scenes per batch (runs keep taking batches unless --once)
 max_workers = 4      # --max-workers:  Number of threads for parallel processing
 max_ffmpeg_procs = 0 # Cap on ffmpeg processes running at once across all threads (0 = no cap).
                      # Each scene thread starts up to max_workers ffmpeg jobs of its own, so the
                      # uncapped peak is max_workers x max_workers.
 low_memory_mb = None # Slow down when available memory drops below this many MB: processes then start one at a
                      # time, and pause up to 2 minutes each below half of it. None = 10% of RAM (1-4 GB); 0 = off.
+                     # Linux only (reads /proc/meminfo).
 batch_sleep = 5      # --batch-sleep:  Seconds to wait between batches (0 = no delay)
 dry_run     = False  # --dry-run:      Simulate processing without writing changes
 once        = False  # --once:         Run one batch then exit
 verbose     = False  # --verbose:      Display additional info including progress bars
 debug       = False  # --debug:        Enable debug output including step notifications and ffmpeg commands
-filemask    = None   # --filemask:     Filter scenes by filename pattern (e.g. 'JoonMali*')
+filemask    = None   # --filemask:     Only files whose name matches (e.g. 'JoonMali*'). Only * and ? are
+                     #                 wildcards and the whole file name must match. Not used by marker mode.
 
 # ─────────────────────────────────────────────
 # Hardware Acceleration
 # ─────────────────────────────────────────────
 vaapi          = True    # Enable VAAPI hardware acceleration if detected (Intel/AMD GPUs)
 nvenc          = False   # Enable NVIDIA NVENC hardware encoder (NVIDIA GPUs)
-cuda_device    = None    # CUDA device index when there are several NVIDIA GPUs (None = first)
+cuda_device    = None    # NVIDIA GPU index for CUDA frame decode (sprite frames, internal phash) when there are
+                         # several (None = first). NVENC encodes and preview/marker decode use ffmpeg's default GPU.
 phash_gpu_scale = False  # Internal phash backend with GPU decode: False = scale frames on the CPU (same pixels as
                          # the videohashes binary), True = scale on the GPU (faster, hashes may differ by a few bits)
-hw_decode      = True    # Decode on the GPU too for previews and marker clips when a hardware encoder is in use
-                         # (falls back to CPU decode for codecs the GPU cannot decode)
+hw_decode      = True    # Decode on the GPU too for previews and marker clips (VAAPI, or NVENC with CUDA decode
+                         # working). Falls back to CPU decode for codecs the GPU cannot decode; rotated (phone)
+                         # videos are always decoded on the CPU.
 cuda_decode    = None    # NVIDIA decode: sprite frames, internal phash backend, and previews/markers with nvenc:
                          # None = follow nvenc, True = on, False = off. Ignored while VAAPI is in use.
 hw_priority    = "vaapi" # Which encoder takes precedence when both are available: "vaapi" or "nvenc"
@@ -116,7 +126,8 @@ vaapi_override = None    # Set by --vaapi / --novaapi CLI flags at runtime (do n
 generate_sprite = True  # --generate-sprite: Enable sprite image generation
 sprite_fast_seek = False # Long videos only (frames more than 10 s apart): grab each sprite frame from the
                          # next keyframe instead of decoding up to the exact time. Much faster on
-                         # software decode; a tile can be up to one keyframe interval late.
+                         # software decode; a tile can be up to one keyframe interval late. No effect with
+                         # CUDA decode; with VAAPI, frames are then grabbed one ffmpeg process each.
 
 # ─────────────────────────────────────────────
 # Preview Video Generation
@@ -133,12 +144,6 @@ preview_skip_seconds  = 15     # Skip this many seconds from the start before sa
 generate_markers      = False  # --generate-markers: Enable marker media generation during scene processing
 marker_batch_size     = 50     # Number of scenes per batch in standalone marker mode — all eligible markers per scene are always included (--standalone-markers)
 
-# ─────────────────────────────────────────────
-# Error Logging
-# ─────────────────────────────────────────────
-error_log_path   = "error_log.txt"  # Path for the error log file
-error_log_max_mb = 10               # Rotate error log when it exceeds this size in MB (0 = no rotation)
-
 # Media type toggles (all enabled by default)
 marker_preview_enabled    = True   # Generate MP4 previews
 marker_thumbnail_enabled  = True   # Generate WebP thumbnails
@@ -148,3 +153,9 @@ marker_screenshot_enabled = True   # Generate JPG screenshots
 marker_preview_duration   = 20     # MP4 clip duration in seconds
 marker_thumbnail_duration = 5      # WebP animation duration in seconds
 marker_thumbnail_fps      = 12     # WebP animation frame rate
+
+# ─────────────────────────────────────────────
+# Error Logging
+# ─────────────────────────────────────────────
+error_log_path   = "error_log.txt"  # Path for the error log file
+error_log_max_mb = 10               # Rotate error log when it exceeds this size in MB (0 = no rotation)

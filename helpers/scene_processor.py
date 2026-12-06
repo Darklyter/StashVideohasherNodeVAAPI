@@ -227,7 +227,7 @@ def process_scene(scene, index=None, total_batch=None, vaapi_supported=False, va
             vtt_file = os.path.join(config.sprite_path, f"{filehash}_thumbs.vtt")
             if not (os.path.exists(sprite_file) and os.path.exists(vtt_file)):
                 if config.debug:
-                    encoder_note = "VAAPI" if vaapi_supported else "software"
+                    encoder_note = "VAAPI" if vaapi_supported else ("CUDA" if ffmpeg_utils.cuda_decode else "software")
                     print(f"🟡 [DEBUG] Starting sprite generation for {filename_pretty}")
                     print(f"🟡 [DEBUG] VideoSpriteGenerator: 81 frames × {encoder_note} extraction → PIL assembly → {sprite_file}")
                 if config.dry_run:

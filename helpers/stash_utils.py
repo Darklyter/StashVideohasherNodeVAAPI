@@ -286,11 +286,11 @@ def get_total_scene_count():
 
 def iter_scenes_with_files(page_size=100):
     """
-    Walk every scene once (stable id order) and yield
-    (scene, stash_path, oshash, duration) for scenes that have a file with an
-    oshash, are not under excluded_paths and are not tagged as errors.
-    Used by the standalone sprite/preview modes. Also applies --filemask and
-    skips scenes that already failed in this run.
+    Walk every scene once, in id order starting at a random page and wrapping
+    around, and yield (scene, stash_path, oshash, duration) for scenes that
+    have a file with an oshash, are not under excluded_paths, match --filemask,
+    are not tagged with hashing_error_tag / media_error_tag and have not failed
+    in this run. Used by the standalone sprite/preview modes.
     """
     skip_tags = {str(config.hashing_error_tag), str(media_error_tag())}
     # Start at a random page and wrap around, so nodes started together do not
@@ -463,7 +463,7 @@ def stale_claims(max_age_hours, now=None):
     """
     Scenes whose in-process claim is older than max_age_hours: left behind by a
     node that crashed, lost power or was force-quit. Claiming a scene updates
-    it, so its updated_at is the claim time at the latest (later updates, e.g.
+    it, so its updated_at is never earlier than the claim time (later updates, e.g.
     the cover, only make a claim look newer, which errs on the safe side).
     Returns [(scene_id, age_hours), ...].
     """

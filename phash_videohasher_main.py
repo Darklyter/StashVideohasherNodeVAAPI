@@ -1,4 +1,4 @@
-# main.py
+# phash_videohasher_main.py
 
 import argparse
 import os
@@ -593,7 +593,7 @@ Other useful options:
     # Basic options
     basic = parser.add_argument_group('Basic Options')
     basic.add_argument("--windows", action="store_true", help=argparse.SUPPRESS)  # deprecated: platform is auto-detected
-    basic.add_argument("--batch-size", type=int, help="Number of scenes to process per run (default: 25)")
+    basic.add_argument("--batch-size", type=int, help="Number of scenes per batch (default: 25)")
     basic.add_argument("--max-workers", type=int, help="Number of threads for parallel processing (default: 4)")
     basic.add_argument("--batch-sleep", type=int, help="Seconds to wait between batches (default: 5, 0 = no delay)")
     basic.add_argument("--dry-run", action="store_true", default=None, help="Simulate processing without writing changes")
@@ -619,8 +619,8 @@ Other useful options:
 
     # Marker options
     markers = parser.add_argument_group('Marker Generation Options')
-    markers.add_argument("--marker-preview-only", action="store_true", help="Generate only MP4 previews for markers (20s clips)")
-    markers.add_argument("--marker-thumbnail-only", action="store_true", help="Generate only WebP thumbnails for markers (5s animations)")
+    markers.add_argument("--marker-preview-only", action="store_true", help="Generate only MP4 previews for markers (marker_preview_duration, default 20s)")
+    markers.add_argument("--marker-thumbnail-only", action="store_true", help="Generate only WebP thumbnails for markers (marker_thumbnail_duration, default 5s)")
     markers.add_argument("--marker-screenshot-only", action="store_true", help="Generate only JPG screenshots for markers (single frames)")
 
     # Hardware acceleration

@@ -1,4 +1,5 @@
 # phashvaapi Python dependencies
+# Requires Python 3.9+
 
 # Stash API client
 stashapp-tools>=0.2.0
@@ -9,10 +10,13 @@ requests>=2.25.0
 # Image processing
 Pillow>=9.1.0
 
-# Perceptual hash computation — required when phash_backend = "internal" in config.py
+# Perceptual hash computation — needed for phash_backend = "internal", tools/phash_compare.py
+# and the tests (not for the default binary backend)
 numpy>=1.20.0
 scipy>=1.7.0
 
 # Progress bars and CLI formatting
 tqdm>=4.60.0
 
+# Development / tests (not needed to run): python -m pytest tests
+# pytest>=7.0

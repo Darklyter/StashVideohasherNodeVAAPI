@@ -1,77 +1,101 @@
 # 📼 StashVideohasherNode (VAAPI)
 
-Got a big Stash library? This script takes the heavy lifting off your Stash server by spreading video processing across as many machines as you want. Each node grabs a batch of unprocessed scenes, does the work, and reports back — with full GPU acceleration to keep things fast.
+**Spread the heavy video work of a big [Stash](https://github.com/stashapp/stash) library across as many machines as you like.**
 
-## What it does
+Each node picks scenes that still need work, generates the media on its own CPU or GPU, and reports back to Stash. Nodes coordinate through Stash tags, so you can start one, two or ten without them stepping on each other.
 
-For each unprocessed scene it finds, the script can generate:
+| It generates | Details |
+|---|---|
+| 🔑 **Phash** | Perceptual hash for StashDB matching and duplicate detection, the same hash Stash computes |
+| 🖼️ **Cover** | Taken from the video when the scene has no cover |
+| 🎞️ **Sprite + VTT** | 9×9 thumbnail grid for timeline scrubbing |
+| ▶️ **Preview** | Short highlight reel (15 × 1 s clips by default) |
+| 📍 **Marker media** | MP4 clip, animated WebP and JPG for every scene marker |
 
-- **Perceptual hash (phash)** — visual fingerprint for your video, used for matching with Stashboxes and finding duplicate videos across your library
-- **Cover image** — extracted from the video if you don't have one
-- **Sprite sheet** — 9×9 thumbnail grid with WebVTT for timeline scrubbing
-- **Preview video** — 15-second highlight reel (15 × 1s clips)
-- **Marker media** — MP4 clips, WebP animations, and JPG screenshots for each scene marker
-
-Everything runs in parallel, one scene won't block another, and a failed scene gets tagged for later review rather than crashing the batch.
-
-> **Note:** This script uses **OSHASH** fingerprinting. If your Stash instance is set to MD5, make sure to switch it to OSHASH in Settings before running.
+GPU acceleration covers Intel/AMD (VAAPI) and NVIDIA (NVENC and CUDA). One failed scene never stops a batch, and a node that loses Stash for a while waits and carries on.
 
 ---
 
-## Requirements
+## Contents
 
-- Python 3.8+ (tested on 3.10 and 3.12)
-- FFmpeg (with VAAPI support if you want GPU acceleration)
+- [Quick start](#quick-start)
+- [Setup](#setup)
+- [Phash backends](#phash-backends)
+- [GPU acceleration](#gpu-acceleration)
+- [Running it](#running-it)
+- [Running on several machines](#running-on-several-machines)
+- [When things fail](#when-things-fail)
+- [Configuration reference](#configuration-reference)
+- [CLI reference](#cli-reference)
+- [Troubleshooting](#troubleshooting)
+- [Tools and tests](#tools-and-tests)
+
+---
+
+## Quick start
 
 ```bash
+git clone https://github.com/Darklyter/StashVideohasherNodeVAAPI.git
+cd StashVideohasherNodeVAAPI
 pip install -r requirements.txt
+cp config.py.example config.py      # then edit it, see Setup below
+
+python phash_videohasher_main.py --health-check                    # everything green?
+python phash_videohasher_main.py --once --batch-size 5 --verbose   # small test run
+python phash_videohasher_main.py                                   # work through the backlog
 ```
 
-Phash generation uses Peolic's videohashes binary by default; a pure-Python backend is also available. See [PHash Backend](#phash-backend) below.
+**You need:**
+
+- Python 3.9 or newer
+- FFmpeg **and** FFprobe (set `ffmpeg` / `ffprobe` in `config.py` if they aren't on your PATH)
+- For Intel/AMD GPUs: an FFmpeg build with VAAPI, the VA driver for your GPU, and `vainfo`
+- For NVIDIA GPUs: an FFmpeg build with NVENC/CUDA
+
+> [!IMPORTANT]
+> Generated files are named by **oshash**. In Stash, set the **Generated file naming hash** (Settings → System) to **oshash**, or Stash won't find the sprites and previews this script writes. Scenes whose file has no oshash fingerprint are tagged with the hashing error tag.
 
 ---
 
 ## Setup
 
-### 1. Point it at your Stash server
+All settings live in `config.py`, which you copy from `config.py.example`. Git doesn't track `config.py`, so pulling updates never overwrites it. If a setting is left out, its built-in default applies. These settings have no default, and the script won't start without them: `stash_host`, `hashing_tag`, `hashing_error_tag`, `cover_error_tag`, `sprite_path` and `preview_path`.
 
-Open `config.py` and fill in your connection details:
-
-```python
-stash_scheme  = "http"          # "http" or "https"
-stash_host    = "127.0.0.1"    # Your Stash server IP or hostname
-stash_port    = 9999            # Your Stash port
-stash_api_key = None            # Paste your API key here if Stash requires auth
-```
-
-To get your API key: Stash → **Settings → Security** → copy or generate the key.
-
-### 2. Set your output paths
-
-Tell the script where your Stash-generated files live:
+### 1. Connect to Stash
 
 ```python
-sprite_path  = "/mnt/stash/generated/vtt"
-preview_path = "/mnt/stash/generated/screenshots"
-marker_path  = "/mnt/stash/generated"   # markers saved under markers/{oshash}/
+stash_scheme  = "http"        # "http" or "https"
+stash_host    = "127.0.0.1"   # your Stash server
+stash_port    = 9999
+stash_api_key = None          # Stash → Settings → Security → API Key, if Stash needs auth
 ```
 
-### 3. Add your tag IDs
+### 2. Point it at Stash's generated folder
 
-The script uses Stash tags to track which scenes are in-progress and which had errors. Create these tags in Stash and drop their IDs here:
+Use the paths **as this machine sees them**:
 
 ```python
-hashing_tag       = 15015   # "In Process" — claimed by a node, don't touch
-hashing_error_tag = 15018   # "Phash Error" — hashing failed
-cover_error_tag   = 15019   # "Cover Error" — cover extraction failed
-media_error_tag   = 15700   # "Media Error" — sprite or preview failed (optional)
+sprite_path  = "/mnt/stash/generated/vtt"           # {oshash}_sprite.jpg + {oshash}_thumbs.vtt
+preview_path = "/mnt/stash/generated/screenshots"   # {oshash}.mp4
+marker_path  = "/mnt/stash/generated"               # markers/{oshash}/… (optional: defaults to the folder above preview_path)
 ```
 
-`media_error_tag` is optional. Without it, sprite and preview failures use `hashing_error_tag`. The health check and every run check that the tags exist and are all different.
+### 3. Create the tags
 
-### 4. Path translation (multi-machine setups)
+Create these tags in Stash and put their IDs here. The ID is in the tag's URL: `/tags/12345` means ID 12345.
 
-If this node and your Stash server see the same files at different paths, add translations:
+```python
+hashing_tag       = 12345   # "In Process": a node is working on this scene
+hashing_error_tag = 12346   # "Phash Error": phash failed, file missing, or no oshash
+cover_error_tag   = 12347   # "Cover Error": cover extraction failed
+media_error_tag   = 12348   # "Media Error": sprite or preview failed (optional)
+```
+
+The IDs must all be different. Every run checks that they exist in Stash. `media_error_tag` is optional: without it, sprite and preview failures get the phash error tag.
+
+### 4. Translate paths (if the node sees files elsewhere)
+
+If Stash stores a file as `/mnt/storage/…` but this machine mounts it at `/mnt/nas/…`:
 
 ```python
 translations = [
@@ -79,344 +103,358 @@ translations = [
 ]
 ```
 
-### 5. Run the health check
+Only path **prefixes** are translated. To try several mounts for the same Stash path, list several entries with the same `orig`; the first one where the file exists wins.
 
-Before your first real run, make sure everything is wired up correctly:
+### 5. Exclude folders (optional)
+
+```python
+excluded_paths = ["/mnt/archive/"]   # Stash paths (before translation), skipped in every mode
+```
+
+### 6. Run the health check
 
 ```bash
 python phash_videohasher_main.py --health-check
 ```
 
-This validates your Stash connection and tag IDs, checks that the configured phash backend is ready, confirms output paths are writable, and does a real test encode on whichever GPU encoder you have configured. All green? You're ready to go.
+It checks:
+
+- the Stash connection and tag IDs
+- the phash backend
+- ffmpeg and ffprobe
+- that the output folder of each enabled media type is writable
+- the temp folder
+- a real test encode on your GPU encoder
+
+The same checks run automatically before every normal run, which stops with exit code 1 if any check fails.
 
 ---
 
-## PHash Backend
+## Phash backends
 
-Phash generation supports two backends, controlled by `phash_backend` in `config.py`:
+Pick one with `phash_backend` in `config.py`.
 
-### Videohashes binary (default)
+| | `"binary"` (default) | `"internal"` |
+|---|---|---|
+| What | [Peolic's videohashes](https://github.com/peolic/videohashes) binary | Pure Python, same algorithm as Stash (goimagehash) |
+| Hash | Exactly what Stash computes | Takes frames the same way; matched Stash's stored hashes on the files tested |
+| Decode | CPU (runs its own ffmpeg) | CPU, or GPU with VAAPI / CUDA |
+| Needs | The binary in `bin/` | `numpy` and `scipy` (in `requirements.txt`) |
 
-```python
-phash_backend = "binary"
-```
+**Binary setup:** download it to `bin/videohashes-linux` (Linux) or `bin\videohashes-windows.exe` (Windows), or set `binary` to its path. On Linux, make it executable with `chmod +x bin/videohashes-linux`.
 
-Uses [Peolic's videohashes binary](https://github.com/peolic/videohashes), which produces exactly the hash Stash would. Download the right executable for your OS into the `bin/` directory. No additional Python dependencies required. It runs its own ffmpeg on the CPU.
-
-### Internal
-
-```python
-phash_backend = "internal"
-```
-
-Pure-Python implementation — no binary needed. Requires numpy and scipy (included in `requirements.txt`):
-
-```bash
-pip install numpy scipy
-```
-
-Implements the same algorithm as goimagehash (the library Stash uses internally), and takes frames the same way as the binary; on the files tested its hashes matched the ones Stash stored. It can decode frames on the GPU (VAAPI or CUDA). With `phash_gpu_scale = True` frames are also scaled on the GPU, which is faster but can change a few bits of the hash. After several GPU failures in a run it switches to software decode.
+**Internal backend on a GPU:** the GPU decodes frames and the CPU scales them, which gives the same pixels as the binary. With `phash_gpu_scale = True` the GPU scales them as well. That is faster, but hashes can differ by a few bits. Rotated (phone) videos are always scaled on the CPU. After 5 GPU failures in a row, the rest of the run hashes in software.
 
 ---
 
-## GPU Acceleration
+## GPU acceleration
 
-The script auto-detects VAAPI at startup and picks the best encoder automatically. You can also override it from the CLI or lock it in via config.
+| | Intel / AMD | NVIDIA |
+|---|---|---|
+| Encoder | VAAPI (found automatically) | NVENC (turn on with `nvenc = True` or `--nvenc`) |
+| Frame decode (sprites, internal phash) | VAAPI | CUDA (`cuda_decode`, follows `nvenc` by default) |
+| Preview / marker clips | Decoded, scaled and encoded on the GPU | Same, when CUDA decode works |
 
-### VAAPI (Intel / AMD)
+**How the encoder is chosen.** With the default `hw_priority = "vaapi"`:
 
-```python
-vaapi = True   # Use VAAPI if detected (default)
-```
+1. **VAAPI**, if a working device is found.
+2. **NVENC**, if `nvenc = True`.
+3. **libx264** (software) otherwise.
 
-```bash
-python phash_videohasher_main.py --vaapi    # force on
-python phash_videohasher_main.py --novaapi  # force off
-```
+With `hw_priority = "nvenc"` and NVENC turned on, NVENC wins over VAAPI.
 
-### NVENC (NVIDIA)
-
-```python
-nvenc = True   # Enable NVENC (default: False)
-```
+**VAAPI detection.** At startup the script checks `/dev/dri/renderD*`, then `/dev/dri/card*`. It takes the first device that `vainfo` says can encode H.264, then runs a test encode on it. If that test fails, the run continues without VAAPI.
 
 ```bash
-python phash_videohasher_main.py --nvenc
-```
-
-### When both are available
-
-```python
-hw_priority = "vaapi"   # "vaapi" (default) or "nvenc"
-```
-
-```bash
+python phash_videohasher_main.py --vaapi      # force on: no startup test, aborts if the device can't encode
+python phash_videohasher_main.py --novaapi    # force off
+python phash_videohasher_main.py --nvenc      # turn on NVENC
 python phash_videohasher_main.py --hw-priority nvenc
 ```
 
-Encoder resolution order: **VAAPI → NVENC → libx264**
+**NVIDIA notes:**
 
-### CUDA decode (NVIDIA)
+- A failed NVENC test encode fails the health check, and the run stops. There is no automatic switch to software.
+- CUDA decode gets a test decode at startup. If that fails, frames are decoded on the CPU and a warning is printed.
+- With several NVIDIA GPUs, `cuda_device = N` picks the one CUDA frame decode uses.
 
-On a system with an NVIDIA GPU and no usable VAAPI device, sprite frames and the `internal` phash backend can also decode and scale on the GPU:
+**Fallbacks.** A video the GPU can't decode falls back to CPU decode and keeps the same encoder. Rotated (phone) videos are always decoded on the CPU so that they come out upright. Set `hw_decode = False` to keep preview and marker decoding on the CPU.
 
-```python
-cuda_decode = None   # None = follow nvenc (default), True = on, False = off
-```
-
-With `nvenc = True` it also covers preview and marker clips, which are then decoded, scaled and encoded on the GPU (VAAPI does the same on Intel/AMD). Set `hw_decode = False` to keep clip decoding on the CPU.
-
-It is ignored while VAAPI is in use and falls back to software for any video the GPU cannot decode. The `binary` phash backend runs its own ffmpeg on the CPU, so set `phash_backend = "internal"` to hash on the GPU.
-
-VAAPI is only picked for a device that can encode H.264. If the auto-detected device fails a test encode at startup, the run continues without VAAPI instead of aborting.
-
-### Performance comparison
-
-When benchmarked on a batch of 25 comparable scenes VAAPI came out ~35% faster than NVENC. Results will vary depending on your GPU generation, driver version, and video characteristics — but GPU acceleration over software is always worth enabling if you have it.
+> In one benchmark of 25 comparable scenes, VAAPI was about 35% faster than NVENC. Your results depend on your GPU, driver and videos, but any GPU beats software.
 
 ---
 
-## Usage
+## Running it
 
-### The basics
-
-**Phash is always generated** — it's the core job and runs unconditionally whenever a scene is processed. You don't need a flag for it.
-
-Sprite and preview generation follow the `generate_sprite` and `generate_preview` settings in `config.py` (both default to `True`). Marker generation is off by default and must be enabled via config or `--generate-markers`. The CLI flags force these on regardless of config.
+### Everyday commands
 
 ```bash
-# Default run — phash + cover + whatever is enabled in config.py, loops until done
-python phash_videohasher_main.py
-
-# Force all generation on, regardless of config
-python phash_videohasher_main.py --generate-sprite --generate-preview --generate-markers
-
-# Run one batch and exit (good for cron)
-python phash_videohasher_main.py --once --batch-size 25
-
-# Test on a small sample first
-python phash_videohasher_main.py --once --batch-size 5 --verbose
-
-# Filter to specific files
-python phash_videohasher_main.py --filemask "JoonMali*" --generate-sprite --generate-preview --once
+python phash_videohasher_main.py                          # loop until no scene needs a phash
+python phash_videohasher_main.py --once --batch-size 25   # one batch, then exit (good for cron)
+python phash_videohasher_main.py --status                 # backlog, claims and error counts across all nodes
+python phash_videohasher_main.py --dry-run --verbose      # show what one batch would do, change nothing
+python phash_videohasher_main.py --filemask "JoonMali*"   # only files whose name matches (* and ? only)
 ```
 
-### Generate missing media in bulk
+A run picks scenes that have no phash yet. For each one it makes the phash and the cover, plus whatever is enabled in `config.py`:
 
-The integrated flags (`--generate-sprite`, `--generate-preview`, `--generate-markers`) only run during scene processing — they won't touch scenes that already have a phash. If you want to backfill sprites, previews, or marker media for scenes that were already hashed, use the standalone modes instead. These search for scenes missing specific media regardless of phash status:
+| Setting | Default | CLI to force on |
+|---|---|---|
+| `generate_sprite` | `True` | `--generate-sprite` |
+| `generate_preview` | `True` | `--generate-preview` |
+| `generate_markers` | `False` | `--generate-markers` |
+
+Marker media are only made for a scene whose phash succeeded in that run.
+
+### Backfill media for scenes that already have a phash
+
+The normal run only touches scenes without a phash. To fill in sprites, previews or marker media for the rest of the library, use the standalone modes:
 
 ```bash
-# Generate missing sprites (50 at a time)
-python phash_videohasher_main.py --standalone-sprites --sprite-batch-size 50 --verbose
-
-# Generate missing previews (25 at a time)
-python phash_videohasher_main.py --standalone-previews --preview-batch-size 25 --verbose
-
-# Generate missing marker media (100 at a time)
-python phash_videohasher_main.py --standalone-markers --marker-batch-size 100 --verbose
-
-# Run all three at once
+python phash_videohasher_main.py --standalone-sprites  --sprite-batch-size 50
+python phash_videohasher_main.py --standalone-previews --preview-batch-size 25
+python phash_videohasher_main.py --standalone-markers  --marker-batch-size 100   # 100 scenes, with all their markers
 python phash_videohasher_main.py --standalone-sprites --standalone-previews --standalone-markers
 ```
 
-You can also generate only specific types of marker media:
+- Each mode scans the library once per run. With `--once`, each mode runs a single batch.
+- Scenes are claimed like in a normal run, so several nodes can backfill together.
+- Scenes whose file this node can't reach are skipped without an error tag.
+- Sprite and preview modes skip scenes with the phash or media error tag, and they honour `--filemask`.
+- Marker mode honours neither error tags nor `--filemask`.
+- To make only one kind of marker media, add `--marker-preview-only`, `--marker-thumbnail-only` or `--marker-screenshot-only`.
 
-```bash
-python phash_videohasher_main.py --standalone-markers --marker-preview-only     # MP4 clips only
-python phash_videohasher_main.py --standalone-markers --marker-thumbnail-only   # WebP animations only
-python phash_videohasher_main.py --standalone-markers --marker-screenshot-only  # JPG screenshots only
-```
+### Stopping
 
-### Error recovery
-
-```bash
-# Retry scenes that previously failed
-python phash_videohasher_main.py --retry-errors
-
-# Clear all error tags to start completely fresh
-python phash_videohasher_main.py --clear-error-tags
-
-# Release every "In Process" claim (asks for 'yes' when run from a terminal; stop all nodes first)
-python phash_videohasher_main.py --clear-hashing-tags
-```
-
-### Check on the cluster
-
-```bash
-python phash_videohasher_main.py --status
-```
-
-Shows, from Stash: how many scenes still need a phash, how many are in process right now (and how old the oldest claim is), and the count on each error tag.
-
-### See what it would do
-
-```bash
-python phash_videohasher_main.py --dry-run --verbose --once
-python phash_videohasher_main.py --standalone-markers --dry-run --verbose
-```
+Press **Ctrl+C** once, or send SIGTERM (for example `systemctl stop`). Running ffmpeg jobs stop, claimed scenes are released, nothing is tagged as an error, and partial files are thrown away. Press Ctrl+C a second time to quit immediately. Any scenes left claimed are released by a later run (see [Running on several machines](#running-on-several-machines)).
 
 ---
 
-## Marker Generation
+## Running on several machines
 
-Marker generation is off by default. Turn it on in `config.py` or with the `--generate-markers` flag:
+Start the script on as many machines as you like, all pointing at the same Stash:
 
-```python
-generate_markers = True
+1. Each node picks a **random page** of scenes that still need work. Scenes already tagged "In Process" are left out.
+2. A worker tags its scene **"In Process"** when it starts. If another node got there first, the scene is skipped.
+3. When the scene is done, or fails, the tag is removed.
 
-# What to generate (all on by default)
-marker_preview_enabled    = True   # 20-second MP4 clips
-marker_thumbnail_enabled  = True   # 5-second WebP animations
-marker_screenshot_enabled = True   # Single JPG frames
+Two nodes can still grab the same scene in a very small window, but the random pages make that rare.
 
-# Timing and quality
-marker_preview_duration   = 20     # MP4 clip length in seconds
-marker_thumbnail_duration = 5      # WebP animation length in seconds
-marker_thumbnail_fps      = 12     # WebP frame rate
-marker_batch_size         = 50     # Batch size for standalone marker mode
-```
+**Stale claims.** A node that dies (power loss, `kill -9`) leaves its scenes tagged "In Process". At startup, every node releases claims older than `stale_claim_hours` (default 6 hours, judged by the scene's last update in Stash). Set it to `0` to turn this off and release claims by hand with `--clear-hashing-tags`.
 
-Marker files are saved alongside your other generated media:
-
-```
-{marker_path}/markers/{oshash}/{seconds}.mp4
-{marker_path}/markers/{oshash}/{seconds}.webp
-{marker_path}/markers/{oshash}/{seconds}.jpg
-```
+**If Stash goes away.** Requests time out instead of hanging. Temporary errors, including "database is locked", are retried. Between batches the node waits (10 s, doubling up to 5 min) and tries again. After 10 failures in a row it gives up with exit code 1.
 
 ---
 
-## CLI Reference
+## When things fail
 
+**One failure never stops the batch.** Each scene is handled on its own:
+
+| What failed | What happens |
+|---|---|
+| Phash, missing file, or no oshash | Tagged with `hashing_error_tag` |
+| Cover | Tagged with `cover_error_tag` |
+| Sprite or preview | Tagged with `media_error_tag` (or `hashing_error_tag` if unset) |
+| Marker media | Not tagged: logged and retried on the next run |
+
+- Every failure is written to `error_log.txt` (`error_log_path`). The log rotates to `.1` when it passes 10 MB (`error_log_max_mb`).
+- A scene that fails is not retried within the same run.
+- Scenes with an error tag are skipped until you deal with them. Either command below respects `--filemask` and `excluded_paths`:
+
+```bash
+python phash_videohasher_main.py --retry-errors       # clear the tags batch by batch and process those scenes again
+python phash_videohasher_main.py --clear-error-tags   # only remove the tags, so normal runs pick the scenes up
 ```
-Core options:
-  --batch-size N        Scenes per batch (default: 25)
-  --max-workers N       Parallel worker threads (default: 4)
-  --once                Process one batch and exit
-  --verbose             Progress bars and detailed output
-  --debug               FFmpeg commands and timing breakdowns
-  --dry-run             Simulate without making changes
-  --filemask PATTERN    Filter scenes by filename (e.g. 'JoonMali*')
 
-Integrated scene processing (only runs on scenes missing a phash):
-  --generate-sprite     Force sprite generation on during scene processing
-  --generate-preview    Force preview generation on during scene processing
-  --generate-markers    Force marker generation on during scene processing
+Every ffmpeg command and every Stash request has its own timeout. A scene still running after 10 minutes prints a "still running" notice (after 5 minutes for a standalone marker). That notice is not a failure.
 
-Standalone modes (runs regardless of phash status — use to backfill existing scenes):
-  --standalone-sprites          Generate missing sprites only
-  --sprite-batch-size N         Batch size (default: 25)
-  --standalone-previews         Generate missing previews only
-  --preview-batch-size N        Batch size (default: 25)
-  --standalone-markers          Generate missing marker media only
-  --marker-batch-size N         Batch size (default: 50)
-  --marker-preview-only         MP4 clips only
-  --marker-thumbnail-only       WebP animations only
-  --marker-screenshot-only      JPG screenshots only
-
-Hardware acceleration:
-  --vaapi                       Force VAAPI on
-  --novaapi                     Force VAAPI off
-  --nvenc                       Enable NVIDIA NVENC
-  --hw-priority {vaapi,nvenc}   Which encoder wins when both are available
-
-Utilities:
-  --health-check        Validate config and exit
-  --status              Show backlog, in-process claims and error counts, and exit
-  --retry-errors        Process scenes with error tags
-  --clear-error-tags    Remove all error tags and exit
-  --clear-hashing-tags  Remove every "In Process" tag and exit (asks for 'yes' in a terminal)
-```
+At the end of a run you get a total, for example `📈 Run total: 24 succeeded, 1 failed in 1 batch(es), 6m 12s`.
 
 ### Exit codes
 
-- `0` — the run finished and at least one item succeeded, or there was nothing to do
-- `1` — every item attempted in the run failed (for example a missing mount), a health check failed, Stash stayed unreachable through repeated retries, or a confirmation was declined
-- `130` — stopped with Ctrl+C
+| Code | Meaning |
+|---|---|
+| `0` | Finished, with at least one success or nothing to do |
+| `1` | See the list below |
+| `130` | Stopped with Ctrl+C or SIGTERM |
+
+The script exits with code `1` when:
+
+- everything it attempted failed (for example, a mount is missing)
+- a health check or tag check failed
+- `config.py` lacks a required setting
+- a batch size or `--max-workers` below 1 was given
+- Stash stayed unreachable
+- you declined a confirmation
 
 ---
 
-## Running on multiple machines
+## Configuration reference
 
-This is where it really shines. Each node claims a batch of scenes via Stash tags, processes them, and releases the claims when done. Other nodes skip anything that's already claimed.
+Every option, with its default, is in [`config.py.example`](config.py.example). The ones you're most likely to change:
 
-1. Node A claims scenes 1–25 (adds "In Process" tag)
-2. Node B sees those as claimed, picks scenes 26–50
-3. When Node A finishes a scene, it removes the tag
-4. That scene is only eligible again if it still needs work
+<details>
+<summary><b>Processing and resources</b></summary>
 
-Each node starts at a random page of the backlog, so nodes rarely pick the same scenes. When two do, the claim check makes one of them skip it. The standalone sprite, preview and marker modes claim scenes the same way.
+| Setting | Default | |
+|---|---|---|
+| `per_page` | `25` | Scenes per batch (`--batch-size`) |
+| `max_workers` | `4` | Scenes processed at once, and ffmpeg jobs per scene (`--max-workers`) |
+| `max_ffmpeg_procs` | `0` | Cap on ffmpeg processes across all threads (0 = none; the uncapped peak is max_workers × max_workers) |
+| `low_memory_mb` | `None` | Below this much free memory, ffmpeg jobs start one at a time, and below half of it each start pauses for up to 2 minutes. `None` = 10% of RAM (1–4 GB), `0` = off. Linux only |
+| `batch_sleep` | `5` | Seconds between batches (`--batch-sleep`) |
+| `stale_claim_hours` | `6` | Release "In Process" claims older than this at startup (0 = never) |
 
-If a node dies without releasing its claims (power loss, `kill -9`), the next node to start releases any claim older than `stale_claim_hours` (default 6). Age is taken from the scene's last update in Stash. Set it to `0` to turn this off and release claims by hand with `--clear-hashing-tags`.
+</details>
 
-If Stash goes away mid-run, requests time out instead of hanging, temporary errors (including "database is locked") are retried, and the main loop waits and retries with growing delays. A scene that fails is not retried by the same run.
+<details>
+<summary><b>Sprites and previews</b></summary>
+
+| Setting | Default | |
+|---|---|---|
+| `generate_sprite` | `True` | 9×9 sprite (160 px tiles) + VTT |
+| `sprite_fast_seek` | `False` | For long videos (frames more than 10 s apart), grab sprite frames from keyframes: much faster without GPU decode, but a tile can be up to one keyframe interval late. No effect with CUDA decode |
+| `generate_preview` | `True` | 640 px wide preview |
+| `preview_clips` | `15` | Number of clips |
+| `preview_clip_length` | `1` | Seconds per clip |
+| `preview_skip_seconds` | `15` | Skip the intro (short videos get a single clip from the start) |
+| `preview_audio` | `False` | Keep the audio |
+
+</details>
+
+<details>
+<summary><b>Markers</b></summary>
+
+| Setting | Default | |
+|---|---|---|
+| `generate_markers` | `False` | Make marker media during normal runs |
+| `marker_preview_enabled` | `True` | `{seconds}.mp4` clip (640 px, no audio) |
+| `marker_thumbnail_enabled` | `True` | `{seconds}.webp` animation |
+| `marker_screenshot_enabled` | `True` | `{seconds}.jpg` frame |
+| `marker_preview_duration` | `20` | MP4 length in seconds |
+| `marker_thumbnail_duration` | `5` | WebP length in seconds |
+| `marker_thumbnail_fps` | `12` | WebP frame rate |
+| `marker_batch_size` | `50` | Scenes per batch in `--standalone-markers` (all their markers included) |
+
+Files go to `{marker_path}/markers/{oshash}/{seconds}.{mp4,webp,jpg}`, where `{seconds}` is the marker time in whole seconds.
+
+</details>
+
+<details>
+<summary><b>Hardware</b></summary>
+
+| Setting | Default | |
+|---|---|---|
+| `vaapi` | `True` | Use VAAPI when a working device is found |
+| `nvenc` | `False` | Use NVIDIA NVENC |
+| `hw_priority` | `"vaapi"` | Which wins when both are available |
+| `hw_decode` | `True` | GPU decode for preview and marker clips |
+| `cuda_decode` | `None` | CUDA frame decode (`None` = follow `nvenc`); ignored while VAAPI is in use |
+| `cuda_device` | `None` | NVIDIA GPU index for CUDA frame decode (`None` = first) |
+| `phash_gpu_scale` | `False` | Internal backend: scale frames on the GPU too |
+
+</details>
 
 ---
 
-## Error Handling
+## CLI reference
 
-**One failure won't take down the batch.** Each scene processes independently. If something goes wrong:
+```text
+Basic options
+  --batch-size N            Scenes per batch (default: 25)
+  --max-workers N           Scenes processed at once (default: 4)
+  --batch-sleep N           Seconds between batches (default: 5, 0 = none)
+  --once                    One batch, then exit
+  --dry-run                 Show what would happen; change nothing
+  --verbose                 Progress bars and more detail
+  --debug                   Also print ffmpeg commands and timings
+  --filemask PATTERN        Only files whose name matches (* and ? only); not used by --standalone-markers
+  --version                 Print the version
 
-- Phash failures get tagged with `hashing_error_tag`
-- Cover failures get tagged with `cover_error_tag`
-- Sprite and preview failures get tagged with `media_error_tag` (or `hashing_error_tag` if that is not set)
-- The failure is logged to `error_log.txt` with a timestamp
-- The scene is skipped in future runs until you explicitly retry it
+Normal runs (scenes without a phash)
+  --generate-sprite         Force sprites on
+  --generate-preview        Force previews on
+  --generate-markers        Force marker media on
 
-Every ffmpeg command and every Stash request has its own timeout, so a stuck video or an unresponsive server fails that step instead of hanging the node. A scene still running after 10 minutes gets a "still running" notice; it is not counted as a failure.
+Standalone backfill (any scene missing the media)
+  --standalone-sprites      --sprite-batch-size N   (default: 25)
+  --standalone-previews     --preview-batch-size N  (default: 25)
+  --standalone-markers      --marker-batch-size N   (scenes, default: 50)
+  --marker-preview-only     Only MP4 clips
+  --marker-thumbnail-only   Only WebP animations
+  --marker-screenshot-only  Only JPG screenshots
 
-At the end of a run the node prints totals for the whole run (successes, failures, batches).
+Hardware
+  --vaapi / --novaapi       Force VAAPI on or off
+  --nvenc                   Turn on NVIDIA NVENC
+  --hw-priority {vaapi,nvenc}
+
+Utilities
+  --health-check            Check the setup and exit
+  --status                  Backlog, claims and error counts across all nodes
+  --retry-errors            Process scenes with an error tag again
+  --clear-error-tags        Remove the error tags and exit
+  --clear-hashing-tags      Remove every "In Process" tag and exit (asks for 'yes' in a terminal; stop all nodes first)
+```
 
 ---
 
 ## Troubleshooting
 
-**VAAPI not working** — Run `--health-check`. Make sure you have Intel/AMD GPU drivers installed, FFmpeg compiled with VAAPI support, and read/write access to `/dev/dri/renderD128` (or whichever device you have).
+**VAAPI isn't used.** Run `--health-check` and `vainfo`. You need the VA driver for your GPU, an FFmpeg build with VAAPI, and read/write access to `/dev/dri/renderD*`. A device that can only decode is skipped; the script needs one that can encode H.264.
 
-Setting up VAAPI on Ubuntu:
+<details>
+<summary>Installing VAAPI drivers on Ubuntu</summary>
 
-- **Intel (Broadwell and newer):** Install `intel-media-va-driver` (or `intel-media-va-driver-non-free` for additional codec support), then verify with `vainfo`. See the [intel/media-driver](https://github.com/intel/media-driver) repo for supported hardware.
-  ```bash
-  sudo apt install intel-media-va-driver vainfo
-  ```
-- **Intel (older / Haswell and below):** Use `i965-va-driver` instead.
-  ```bash
-  sudo apt install i965-va-driver vainfo
-  ```
-- **AMD:** VAAPI support is included in Mesa — install `mesa-va-drivers` and the AMDGPU firmware.
-  ```bash
-  sudo apt install mesa-va-drivers vainfo
-  ```
-- **FFmpeg VAAPI guide:** [trac.ffmpeg.org/wiki/Hardware/VAAPI](https://trac.ffmpeg.org/wiki/Hardware/VAAPI) — covers filter graphs, encode/decode support, and troubleshooting FFmpeg-specific issues.
-- **Ubuntu community wiki:** [help.ubuntu.com/community/HardwareVideoAcceleration](https://help.ubuntu.com/community/HardwareVideoAcceleration) — broader overview of VA-API, VDPAU, and NVENC setup on Ubuntu.
+| Hardware | Install |
+|---|---|
+| Intel, Broadwell and newer | `sudo apt install intel-media-va-driver vainfo` (or `intel-media-va-driver-non-free` for more codecs), see [intel/media-driver](https://github.com/intel/media-driver) |
+| Intel, Haswell and older | `sudo apt install i965-va-driver vainfo` |
+| AMD | `sudo apt install mesa-va-drivers vainfo` plus the AMDGPU firmware |
 
-**Leftover temp directories** — Temp files go in `.tmp/<hostname>-<pid>/` and are removed when the run ends, including after Ctrl+C. Directories left by a hard kill are cleaned up by the next run on the same machine.
+More help: the [FFmpeg VAAPI guide](https://trac.ffmpeg.org/wiki/Hardware/VAAPI) and the [Ubuntu hardware video acceleration wiki](https://help.ubuntu.com/community/HardwareVideoAcceleration).
 
-**Stopping a run** — Press Ctrl+C once: running ffmpeg jobs are stopped, claimed scenes are released, nothing is tagged as an error, and partial output files are discarded. Press Ctrl+C a second time to force quit immediately. Scenes left tagged as in-process are released automatically after `stale_claim_hours`, or right away with `--clear-hashing-tags`.
+</details>
 
-**Error tags piling up** — Check `error_log.txt` to see what failed, fix any config issues, then:
+**Error tags piling up.** Look in `error_log.txt` for the reason and fix it (a wrong path translation is the usual one: the message names both the Stash path and the local path). Then run `--retry-errors`.
+
+**Scenes stuck "In Process".** They are released automatically after `stale_claim_hours`. To release them now, stop every node and run `--clear-hashing-tags`. That also releases scenes that running nodes are working on.
+
+**Slow sprites on long videos.** Set `sprite_fast_seek = True`.
+
+**Running out of memory.** Lower `max_workers`, or set `max_ffmpeg_procs`. On Linux the low-memory brake (`low_memory_mb`) also slows things down by itself when memory runs short.
+
+**Leftover temp files.** Temp files go in `.tmp/<hostname>-<pid>/` in the project folder, and they're removed when the run ends, including after Ctrl+C. On Linux, folders left behind by a hard kill are removed by the next run on the same machine.
+
+---
+
+## Tools and tests
+
+**Compare phash methods.** `tools/phash_compare.py` is read-only. It hashes a sample of your library with every method this machine supports and compares the results with the phashes Stash already has:
+
 ```bash
-python phash_videohasher_main.py --clear-error-tags
-python phash_videohasher_main.py --retry-errors
+python tools/phash_compare.py select --out sample.json
+python tools/phash_compare.py run --ids sample.json --out results.jsonl
+python tools/phash_compare.py report results.jsonl
 ```
 
-**Process hangs** — The timeouts on each ffmpeg command and Stash request should prevent this. A scene that runs long prints a "still running" notice after 10 minutes; check `error_log.txt` for scenes that timed out.
+**Run the tests.** The tests need pytest and a `config.py` on the import path (a copy of `config.py.example` will do). Tests that need real ffmpeg or a VAAPI device skip themselves when those aren't available.
 
-**Slow sprites on long videos** — Set `sprite_fast_seek = True` to grab sprite frames from keyframes. Much faster without GPU decode; a tile can land up to one keyframe interval after its timestamp.
+```bash
+python -m pytest tests
+```
+
+For how the code fits together, see [ARCHITECTURE.md](ARCHITECTURE.md). For release notes, see [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
-## License
+## License and credits
 
-MIT — see [LICENSE](LICENSE)
+MIT, see [LICENSE](LICENSE).
 
-## Credits
-
-- [Stash](https://github.com/stashapp/stash) — the media organizer this was built for
-- [goimagehash](https://github.com/corona10/goimagehash) — the perceptual hash algorithm this implements
-- [Peolic's videohashes](https://github.com/peolic/videohashes) — alternative binary backend
+- [Stash](https://github.com/stashapp/stash), the media organizer this was built for
+- [goimagehash](https://github.com/corona10/goimagehash), the perceptual hash algorithm the internal backend implements
+- [Peolic's videohashes](https://github.com/peolic/videohashes), the default phash binary
 - Everyone who filed bugs and tested fixes
 
----
-
-**Pro tip:** Run this on a few machines simultaneously, set `--batch-size 50`, schedule it with cron, and let it work through your backlog overnight.
+> **Pro tip:** run it on a few machines at once with `--batch-size 50` and let it chew through your backlog overnight.

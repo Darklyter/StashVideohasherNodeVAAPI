@@ -2,7 +2,8 @@
 #
 # Fills in settings that an older config.py does not define, so a node whose
 # config.py predates a release keeps working after an update. Values here match
-# config.py.example. Machine-specific settings (Stash host, tag ids, output
+# config.py.example, except ffmpeg/ffprobe (taken from PATH) and translations
+# (none), whose example values are only placeholders. Machine-specific settings (Stash host, tag ids, output
 # paths) have no sensible default and are reported by missing_required().
 
 import os

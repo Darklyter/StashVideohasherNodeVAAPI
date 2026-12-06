@@ -21,9 +21,12 @@
 # division for the final pixel value, while PIL uses float arithmetic throughout.
 # The _nfnt_resize_bilinear() function reimplements the exact nfnt arithmetic.
 #
-# VAAPI note: accelerates hardware decode + scale for the 25 frame extractions.
-# Gains are modest (no encode step in phash) but worthwhile on HEVC/high-bitrate
-# content where decode is the bottleneck.  Falls back to software automatically.
+# GPU note: with VAAPI or CUDA decode the 25 frames are decoded on the GPU in a
+# few ffmpeg processes. Scaling stays on the CPU unless phash_gpu_scale = True
+# (CPU scaling reproduces the binary's pixels); rotated videos are always scaled
+# on the CPU. Files with several video streams and GPU errors fall back to
+# software, and after GPU_FAILURE_LIMIT failures in a row the rest of the run
+# uses software.
 
 import math
 import os

@@ -1,801 +1,470 @@
-# Architecture Documentation
-
-This document provides detailed technical information about the phashvaapi system architecture, design decisions, and implementation details.
-
-## Table of Contents
-- [System Overview](#system-overview)
-- [Core Components](#core-components)
-- [Processing Pipeline](#processing-pipeline)
-- [Standalone Generation Modes](#standalone-generation-modes)
-- [Marker Generation System](#marker-generation-system)
-- [Hardware Acceleration](#hardware-acceleration)
-- [Distributed Processing](#distributed-processing)
-- [Error Handling](#error-handling)
-- [Performance Optimizations](#performance-optimizations)
-
-## System Overview
-
-phashvaapi is a multi-threaded video processing pipeline that integrates with Stash to automatically generate video metadata and derivatives. The system is designed for:
-
-- **High throughput** - Process hundreds of videos per hour
-- **Reliability** - Graceful error handling and recovery
-- **Scalability** - Distributed processing across multiple systems
-- **Efficiency** - Hardware acceleration and optimized workflows
-
-### Design Principles
-
-1. **Idempotency** - Operations can be safely retried without side effects
-2. **Isolation** - Failures in one scene don't affect others
-3. **Transparency** - Comprehensive logging and progress reporting
-4. **Flexibility** - Configurable via CLI and config file
-
-## Core Components
-
-### 1. Main Orchestrator (`phash_videohasher_main.py`)
-
-**Responsibilities:**
-- CLI argument parsing and configuration
-- VAAPI detection and device path resolution
-- Batch processing loop coordination
-- Thread pool management
-- Graceful shutdown handling
-
-**Key Functions:**
-```python
-def apply_cli_args(args)
-    # Applies CLI arguments to config module
-
-def clean_temp_dirs()
-    # Removes leftover temporary directories from previous runs
-
-def main()
-    # Main processing loop
-```
-
-**Processing Loop:**
-```
-1. Clean temporary directories
-2. Discover scenes (random batch selection)
-3. Initialize thread pool
-4. Submit scenes to workers
-5. Wait for completion
-6. Handle Ctrl+C gracefully
-7. Repeat or exit based on --once flag
-```
-
-### 2. Scene Discovery (`helpers/scene_discovery.py`)
-
-**Purpose:** Query Stash API to find unprocessed scenes and select a random batch to minimize overlap across distributed systems.
-
-**Query Filter:**
-- Scenes without a phash fingerprint
-- Excludes scenes tagged with: `hashing_tag`, `hashing_error_tag`, `cover_error_tag`
-- Sorted by creation date (newest first)
-
-**Batch Selection Strategy:**
-```python
-# Step 1: Count total matching scenes
-total_count = len(all_scenes)
-
-# Step 2: Calculate total pages
-total_pages = (total_count + per_page - 1) // per_page
-
-# Step 3: Randomly select one page
-selected_page = random.randint(1, total_pages)
-
-# Step 4: Fetch that specific page
-batch_scenes = stash.find_scenes(page=selected_page)
-```
-
-**Why Random Selection?**
-- Multiple systems can run concurrently without coordination
-- Reduces likelihood of processing the same scenes
-- Combined with scene claiming for race condition mitigation
-
-### 3. Scene Processor (`helpers/scene_processor.py`)
-
-**Purpose:** Orchestrate all processing steps for a single scene.
-
-**Function Signature:**
-```python
-def process_scene(scene, index=None, total_batch=None,
-                  vaapi_supported=False, vaapi_device=None)
-```
-
-**Processing Steps:**
-1. Path translation (network storage → local paths)
-2. File existence verification
-3. Scene claiming (add `hashing_tag`)
-4. **Try block begins:**
-   - Perceptual hash generation
-   - Cover image extraction (if needed)
-   - Sprite sheet generation (if enabled)
-   - Preview video generation (if enabled)
-5. **Finally block:**
-   - Scene release (remove `hashing_tag`)
-
-**Error Isolation:**
-- Each step wrapped in try/except
-- Early returns on critical failures
-- Finally block ensures scene always released
-- Errors logged and tagged appropriately
-
-### 4. Stash API Wrapper (`helpers/stash_utils.py`)
-
-**Purpose:** Abstraction layer over StashAPI with dry-run support.
-
-**Key Functions:**
-```python
-claim_scene(scene_id)           # Add hashing_tag
-release_scene(scene_id)         # Remove hashing_tag
-tag_scene_error(scene_id, tag)  # Add error tag, remove hashing_tag
-update_phash(file_id, phash)    # Set phash fingerprint
-update_cover(scene_id, data)    # Upload cover image
-log_scene_failure(...)          # Write to error_log.txt
-```
-
-**Dry-Run Mode:**
-- All write operations check `config.dry_run`
-- Print what would be done instead of making changes
-- Allows safe testing without modifying Stash database
-
-### 5. VAAPI Detection (`helpers/vaapi_utils.py`)
-
-**Purpose:** Detect GPU video acceleration capability and device path.
-
-**Detection Algorithm:**
-```python
-def vaapi_available():
-    device_paths = [
-        "/dev/dri/renderD128",  # Primary render node
-        "/dev/dri/card0",       # Primary card
-        "/dev/dri/card1"        # Secondary card
-    ]
-    for device in device_paths:
-        try:
-            result = subprocess.run([
-                "vainfo", "--display", "drm", "--device", device
-            ], timeout=5)
-            if "VA-API version" in output and "Driver version" in output:
-                return True, device  # Found working device
-        except:
-            continue
-    return False, None  # No VAAPI support
-```
-
-**Detection Timing:**
-- Called once at startup in main script
-- Result passed to all workers and generators
-- Eliminates hundreds of redundant subprocess calls
-
-### 6. Sprite Generator (`helpers/video_sprite_generator.py`)
-
-**Purpose:** Generate 9×9 thumbnail grids with WebVTT metadata for video scrubbing.
-
-**Architecture:**
-```python
-class VideoSpriteGenerator:
-    def __init__(self, ..., use_vaapi=None, vaapi_device=None)
-
-    def generate_sprite(self)
-        # Main entry point
-
-    def take_screenshots(self)
-        # Extract 81 frames in parallel
-        # Detect VAAPI once, pass to all workers
-
-    def extract_and_resize(self, i, interval, use_vaapi)
-        # Worker function for single frame
-        # Uses VAAPI or software based on passed flag
-
-    def create_sprite(self)
-        # Assemble frames into single image
-```
-
-**Optimization: Single VAAPI Detection**
-```python
-# BEFORE (inefficient):
-def extract_and_resize(self, i, interval):
-    vaapi_ok, _ = vaapi_available()  # Called 81 times! ❌
-
-# AFTER (optimized):
-def take_screenshots(self):
-    use_vaapi = self.use_vaapi  # Passed from parent ✅
-    futures = [executor.submit(self.extract_and_resize, i, interval, use_vaapi)]
-```
-
-**Performance Impact:**
-- Each `vaapi_available()` call: ~50-100ms
-- 81 calls per video: ~4-8 seconds overhead
-- Optimization saves 4-8 seconds per video
-
-### 7. Preview Generator (`helpers/preview_video_generator.py`)
-
-**Purpose:** Create preview videos by extracting and concatenating clips.
-
-**Architecture:**
-```python
-class PreviewVideoGenerator:
-    def __init__(self, ..., use_vaapi=None, vaapi_device=None)
-
-    def generate_preview(self)
-        # Main entry point
-
-    def generate_clips(self)
-        # Extract 15 clips in parallel
-        # Uses VAAPI device if enabled
-
-    def concatenate_clips(self, clips)
-        # Combine clips into single video
-        # Respects VAAPI setting (critical fix!)
-```
-
-**Critical Fix: Concatenation VAAPI Respect**
-```python
-# BEFORE (bug):
-def concatenate_clips(self, clips):
-    command.extend([
-        '-vaapi_device', '/dev/dri/renderD128',  # Always added! ❌
-        '-c:v', 'h264_vaapi',
-    ])
-
-# AFTER (fixed):
-def concatenate_clips(self, clips):
-    use_vaapi = self.use_vaapi if self.use_vaapi is not None else False
-    if use_vaapi:
-        command.extend(['-vaapi_device', self.vaapi_device, ...])  ✅
-    else:
-        command.extend(['-c:v', 'libx264', ...])  ✅
-```
-
-### 8. Discovery Modules
-
-**Purpose:** Find scenes/markers missing specific media types for standalone generation.
-
-#### Sprite Discovery (`helpers/sprite_discovery.py`)
-```python
-def discover_missing_sprites(limit=None):
-    """
-    Query all scenes from Stash, check if sprite files exist.
-
-    Returns: list[dict] with:
-        - scene_id, video_path, oshash, duration, scene_title
-    """
-```
-
-**Logic:**
-1. Query all scenes via Stash API
-2. Check if `{sprite_path}/{oshash}_sprite.jpg` exists
-3. Translate Docker/Stash paths to local paths
-4. Verify source video file exists
-5. Apply limit if specified
-
-#### Preview Discovery (`helpers/preview_discovery.py`)
-```python
-def discover_missing_previews(limit=None):
-    """
-    Query all scenes from Stash, check if preview files exist.
-
-    Returns: list[dict] with:
-        - scene_id, video_path, oshash, duration, scene_title
-    """
-```
-
-**Logic:** Similar to sprite discovery, checks for `{preview_path}/{oshash}.mp4`
-
-#### Marker Discovery (`helpers/marker_discovery.py`)
-```python
-def discover_missing_markers(limit=None):
-    """
-    Query all markers from Stash, check if marker media exists.
-
-    Returns: list[dict] with:
-        - marker_id, scene_id, seconds, video_path, oshash, marker_title
-    """
-```
-
-**Logic:**
-1. Query all markers via `stash.find_scene_markers()`
-2. For each marker, check if output files exist:
-   - `{marker_path}/markers/{oshash}/{int(seconds)}.mp4` (if enabled)
-   - `{marker_path}/markers/{oshash}/{int(seconds)}.webp` (if enabled)
-   - `{marker_path}/markers/{oshash}/{int(seconds)}.jpg` (if enabled)
-3. Translate paths and verify source video exists
-4. Apply limit if specified
-
-### 9. Marker Generator (`helpers/marker_generator.py`)
-
-**Purpose:** Generate media files (MP4/WebP/JPG) for scene markers (timestamps within videos).
-
-**Architecture:**
-```python
-class MarkerGenerator:
-    def __init__(self, video_path, marker_seconds, oshash, output_base_dir,
-                 ffmpeg='ffmpeg', ffprobe='ffprobe',
-                 preview_enabled=True, thumbnail_enabled=True, screenshot_enabled=True,
-                 preview_duration=20, thumbnail_duration=5, thumbnail_fps=12,
-                 use_vaapi=None, vaapi_device=None)
-
-    def generate_preview(self)       # MP4 preview (20-second clip)
-    def generate_thumbnail(self)     # WebP thumbnail (5-second animation)
-    def generate_screenshot(self)    # JPG screenshot (single frame)
-    def generate_marker(self)        # Main orchestrator with try/finally
-    def clean_temp_dirs(self)        # Cleanup temporary directories
-```
-
-**File Structure:**
-```
-{marker_path}/markers/{oshash}/{int(seconds)}.{mp4|webp|jpg}
-
-Example:
-/mnt/stash/stash/generated/markers/abc123def456/15.mp4
-/mnt/stash/stash/generated/markers/abc123def456/15.webp
-/mnt/stash/stash/generated/markers/abc123def456/15.jpg
-```
-
-**Integer Truncation:**
-- Marker at 15.2 seconds → filename `15.mp4`
-- Marker at 15.9 seconds → filename `15.mp4` (overwrites previous)
-- Design choice for collision handling
-
-**Media Generation:**
-
-1. **MP4 Preview (20-second clip):**
-```bash
-# VAAPI:
-ffmpeg -vaapi_device {device} -ss {seconds} -t 20 -i {video} \
-  -vf 'format=nv12,hwupload,scale_vaapi=640:-2' \
-  -c:v h264_vaapi -global_quality 18 -an {output}
-
-# NVENC:
-ffmpeg -ss {seconds} -t 20 -i {video} \
-  -vf 'scale=640:-2' -c:v h264_nvenc -cq:v 18 -preset p4 -an {output}
-
-# Software fallback:
-ffmpeg -ss {seconds} -t 20 -i {video} \
-  -vf 'scale=640:-2' -c:v libx264 -crf 18 -preset slow -an {output}
-```
-
-2. **WebP Thumbnail (5-second animation):**
-```bash
-ffmpeg -ss {seconds} -t 5 -i {video} \
-  -vf 'scale=640:-2,fps=12' \
-  -c:v libwebp -lossless 1 -q:v 70 -compression_level 6 -loop 0 {output}
-```
-
-3. **JPG Screenshot (single frame):**
-```bash
-ffmpeg -ss {seconds} -i {video} \
-  -vframes 1 -q:v 2 {output}
-```
-
-**Error Isolation:**
-- Marker failures don't affect scene processing success
-- Logged separately via `log_marker_failure()`
-- Markers don't support Stash tags (no error tagging)
-- Errors written to `error_log.txt`
-
-## Standalone Generation Modes
-
-Standalone modes allow generating sprites, previews, and markers without full scene processing.
-
-### Architecture
-
-**Worker Functions:**
-```python
-def process_sprite(scene_data, index, total, vaapi_supported, vaapi_device):
-    """Generate sprite for a single scene (standalone mode)."""
-
-def process_preview(scene_data, index, total, vaapi_supported, vaapi_device):
-    """Generate preview for a single scene (standalone mode)."""
-
-def process_marker(marker_data, index, total, vaapi_supported, vaapi_device):
-    """Generate marker media for a single marker (standalone mode)."""
-```
-
-### Standalone Mode Detection
-
-```python
-standalone_mode = (
-    args.standalone_sprites or
-    args.standalone_previews or
-    args.standalone_markers or
-    args.generate_markers  # Alias for standalone_markers
-)
-
-if standalone_mode:
-    # Execute standalone generation and exit
-    # Don't enter main scene processing loop
-```
-
-### Usage Patterns
-
-**Standalone sprite generation:**
-```bash
-python phash_videohasher_main.py --standalone-sprites --sprite-batch-size 50 --verbose
-```
-
-**Standalone preview generation:**
-```bash
-python phash_videohasher_main.py --standalone-previews --preview-batch-size 25 --verbose
-```
-
-**Standalone marker generation:**
-```bash
-python phash_videohasher_main.py --standalone-markers --marker-batch-size 100 --verbose
-```
-
-**Combined standalone generation:**
-```bash
-python phash_videohasher_main.py --standalone-sprites --standalone-previews --standalone-markers --verbose
-```
-
-### Benefits
-
-1. **Flexibility** - Generate specific media types without full processing
-2. **Performance** - Skip unnecessary work (phash, cover)
-3. **Scheduling** - Run different generation types at different times
-4. **Testing** - Test specific generators in isolation
-
-## Processing Pipeline
-
-### Mode Selection
+# Architecture
+
+This document describes how phashvaapi 1.5.0 works, for developers who want to understand or change the code. For installation and day-to-day use see README.md; for release history see CHANGELOG.md.
+
+## Contents
+
+- [Overview](#overview)
+- [Startup sequence](#startup-sequence)
+- [Integrated scene pipeline](#integrated-scene-pipeline)
+- [Standalone modes](#standalone-modes)
+- [The batch runner](#the-batch-runner)
+- [Concurrency and resource limits](#concurrency-and-resource-limits)
+- [Hardware acceleration](#hardware-acceleration)
+- [Internal phash backend](#internal-phash-backend)
+- [Stash client](#stash-client)
+- [Distributed coordination](#distributed-coordination)
+- [Error handling and logging](#error-handling-and-logging)
+- [Shutdown, exit codes and run totals](#shutdown-exit-codes-and-run-totals)
+- [Temporary files and atomic output](#temporary-files-and-atomic-output)
+- [Module reference](#module-reference)
+- [Testing](#testing)
+
+## Overview
+
+phashvaapi is a worker node for a Stash server. It asks Stash for scenes that still need work, processes them locally with ffmpeg, and writes the results back: the phash fingerprint and cover image go to Stash through its GraphQL API, while sprites, VTT files, preview videos and marker media are written as files into Stash's generated folders. Any number of nodes can run against the same Stash; they coordinate only through tags on the scenes.
+
+The node has two modes:
+
+- **Integrated** (default): pick a random page of scenes without a phash, then for each scene compute the phash and, as configured, a cover, sprite, preview and marker media.
+- **Standalone** (`--standalone-sprites`, `--standalone-previews`, `--standalone-markers`): scan the library for missing sprite, preview or marker files and generate only those.
+
+Both modes feed batches of work items into the same thread-pool runner, and every external program (ffmpeg, ffprobe, the phash binary) is started through one wrapper, `ffmpeg_utils.run()`.
+
+### Design principles
+
+- **Stash is the only shared state.** There is no coordinator. A node claims a scene by adding `hashing_tag` and marks failures with error tags; everything else is local.
+- **Every write is idempotent.** Adding or removing a tag, setting a fingerprint and setting a cover can be repeated safely, which is what makes request retries safe.
+- **Failures are contained.** A failing step is logged and tagged; it does not stop the other steps of the scene, other scenes in the batch, or the run.
+- **Nothing half-written looks finished.** Output files are written under a temporary name and renamed into place only on success.
+- **Nothing can hang forever.** Every subprocess and every Stash request has a timeout, so the batch runner needs no per-item time limit.
+- **Interruption is not failure.** Shutdown raises `ShutdownRequested`, a `BaseException`, so the `except Exception` handlers that tag errors never see it, while `finally` blocks (claim release, temp cleanup) still run.
+- **Hardware is decided once.** GPU support is resolved at startup and handed to the generators; each generator falls back to the CPU per video when the GPU fails.
+
+## Startup sequence
+
+`main()` in `phash_videohasher_main.py`:
+
+1. `chdir` to the project directory, so relative paths in `config.py` (binary, error log) work from cron or systemd.
+2. Parse the CLI and apply it to the `config` module (`apply_cli_args`). A flag overrides config only when it was passed. `--batch-size` sets `per_page`; numeric flags below 1 exit with code 1; `--vaapi`/`--novaapi` set `config.vaapi_override`; `--marker-*-only` set the three `marker_*_enabled` flags.
+3. Register `signal_handler` for SIGINT and SIGTERM.
+4. Call `_run(args)` inside `try/finally`; the `finally` runs `clean_tmp(final=True)` and resets the terminal.
+
+`_run(args)`:
+
+1. **Config defaults.** Importing `helpers/config_defaults.py` fills every optional setting that `config.py` does not define from `DEFAULTS` (values match `config.py.example`, except `ffmpeg`/`ffprobe`, taken from `PATH`, and `translations`, empty), so an old `config.py` keeps working after an update. `marker_path` defaults to the parent directory of `preview_path`. If a setting from `REQUIRED` is missing (`stash_host`, `hashing_tag`, `hashing_error_tag`, `cover_error_tag`, `sprite_path`, `preview_path`) the run exits with 1.
+2. **GPU resolution** (see [Hardware acceleration](#encoder-resolution-at-startup)).
+3. **Utility commands**, each of which exits afterwards:
+   - `--health-check`: run the health check, exit 0 or 1.
+   - `--clear-error-tags`: remove every error tag from scenes that pass `excluded_paths`/`--filemask`.
+   - `--status`: read-only report of the cluster: scenes waiting for a phash, scenes in process with the age of the oldest claim (and how many are older than `stale_claim_hours`), and a count per error tag.
+   - `--clear-hashing-tags`: remove `hashing_tag` from every scene, including live claims of other nodes. On a terminal it asks for `yes` first.
+4. **Dry run:** the health check is skipped, but `check_tags()` still runs, because wrong tag ids would make every claim fail. Any problem exits with 1.
+5. **Otherwise the health check runs** and a failure aborts the run with 1.
+6. **Dispatch:** `run_standalone()` if any `--standalone-*` flag is set, else `run_scenes()`. `--generate-markers` is not a standalone mode; it only adds markers to integrated processing.
+
+### Health check
+
+`helpers/health_check.run_health_check(vaapi_device)` runs these checks and prints one line each:
+
+| Check | What it does |
+|---|---|
+| Stash API Connection | `find_scenes(per_page=1)` |
+| Stash Tags | `check_tags()`: each tag id set, all distinct, each known to Stash (`findTag`) |
+| PHash Backend | binary exists and is executable, or numpy/scipy import for the internal backend |
+| FFmpeg/FFprobe | `-version` of both |
+| Output Paths | sprite/preview/marker paths exist and are writable, for each `generate_*` that is on |
+| Temp Directory | a file can be written in this process's temp directory |
+| VAAPI Device / VAAPI Encoding | only when VAAPI is in use: device readable/writable, and a real 1-second `h264_vaapi` test encode |
+| NVENC Encoding | only when NVENC is configured and VAAPI is not in use: a real `h264_nvenc` test encode |
+
+## Integrated scene pipeline
+
+### Main loop (`run_scenes`)
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                         Startup                              │
-│  • Parse CLI arguments                                       │
-│  • Detect VAAPI (once)                                       │
-│  • Initialize configuration                                  │
-│  • Run health checks                                         │
-└────────────────────────┬────────────────────────────────────┘
-                         │
-                         ▼
-           ┌─────────────┴─────────────┐
-           │  Standalone Mode Active?  │
-           └──────┬──────────────┬─────┘
-                  │ YES          │ NO
-                  ▼              ▼
-      ┌───────────────┐   ┌──────────────────┐
-      │  Standalone   │   │  Integrated      │
-      │  Generation   │   │  Scene           │
-      │  Mode         │   │  Processing      │
-      └───────────────┘   └──────────────────┘
+release stale claims (older than stale_claim_hours)
+loop until shutdown:
+    clean_tmp()                                   # this process's temp dir + dead processes'
+    choose a batch:
+        --retry-errors: first time, snapshot get_error_scenes();
+                        take the next per_page scenes, clear their error tags, then drop them from the snapshot
+        otherwise:      count = get_total_scene_count(); exit if 0
+                        scenes = discover_scenes(count)
+    on a Stash error: StashOutage backoff (10s doubling to 300s), give up after 10 in a row (exit 1)
+    empty page: wait 2s and retry; exit after 5 empty pages in a row
+    run_batch(scenes, process_scene, ..., warn_after=600)
+    stop on --once, on a dry run (nothing was written, so the same scenes would be picked again) or on shutdown
+    sleep batch_sleep seconds (interruptible)
+print run total, return exit code
 ```
 
-### High-Level Flow: Integrated Mode
+### Discovery (`helpers/scene_discovery.py`)
+
+`pending_scene_filter()` (in `stash_utils`) is the Stash filter for "needs a phash":
+
+- `phash IS_NULL`, so a scene stays eligible until every one of its files has a phash;
+- tags EXCLUDES `hashing_tag`, `hashing_error_tag`, `cover_error_tag`;
+- `excluded_paths` as a `NOT_MATCHES_REGEX` on the path prefix;
+- `--filemask` as a `MATCHES_REGEX` built by `_glob_to_regex()`: only `*` and `?` are wildcards, matched against the file name.
+
+Because the filters are in the query, the count and the page numbers cover only eligible scenes. `discover_scenes()`:
+
+1. counts with a count-only query (`find_scenes(per_page=1, get_count=True)`, no scene data transferred);
+2. picks a random page in `1..ceil(count / per_page)`, so nodes rarely pick the same scenes;
+3. fetches that page sorted by `created_at DESC` with the files, fingerprints and screenshot URL;
+4. drops scenes that fail the client-side re-check (`scene_matches_local_filters`) or that already failed or were processed in this run (`skip_this_run`). A page can therefore come back short or empty.
+
+### Processing a scene (`helpers/scene_processor.process_scene`)
+
+The primary file is `files[0]`. Its oshash names every output.
+
+**Before the claim** (each failure returns early, `success=False`):
+
+1. Shutdown requested: return `interrupted` (counted as neither success nor failure).
+2. Oshash missing or containing `:`, `/` or `\`: log, tag `hashing_error_tag`.
+3. Translate the path (`paths.translate_path`) and check the file exists; if not, log and tag `hashing_error_tag` with both the Stash and the local path.
+4. `is_scene_claimed()` re-reads the scene's tags; if another node claimed it, return `skipped`. If this check itself fails it is ignored.
+5. `claim_scene()` adds `hashing_tag`. If that fails, the scene is logged, marked failed for this run and released, without an error tag.
+
+**After the claim** every step runs, whatever happened in the previous one:
+
+| Step | When it runs | On failure |
+|---|---|---|
+| Phash | for every file of the scene without a phash (secondary files are translated separately) | log, `hashing_error_tag`, scene fails; markers are skipped |
+| Cover | when the scene's screenshot URL returns Stash's SVG placeholder | log, `cover_error_tag`; scene result unaffected |
+| Sprite | `generate_sprite` on and `<oshash>_sprite.jpg` or `<oshash>_thumbs.vtt` missing | log, `media_error_tag()`, scene fails |
+| Preview | `generate_preview` on and `<oshash>.mp4` missing | log, `media_error_tag()`, scene fails |
+| Markers | `generate_markers` on and every phash succeeded | per marker: console + error log only; scene result unaffected |
+
+`generate_sprite`/`generate_preview` come from config or are forced on by `--generate-sprite`/`--generate-preview`; `generate_markers` from config or `--generate-markers`.
+
+Details:
+
+- **Phash.** With `phash_backend = "binary"` the node runs `<binary> -json <file>` (timeout 300 s) and rejects output whose `duration` is 0 or missing (a damaged file hashed as 25 copies of its first frame). Any other value uses the [internal backend](#internal-phash-backend). The phash is stored with `file_set_fingerprints`.
+- **Cover.** The placeholder check is an HTTP GET of `paths.screenshot` (with the `ApiKey` header when set, 10 s timeout). The frame is grabbed with `ffmpeg -ss <seek> -i <file> -vframes 1 cover.jpg`, trying seeks 30 s, 5 s and 0 s until a non-empty file appears, then uploaded as a base64 data URL. Covers are always CPU-decoded.
+- **Markers.** `get_scene_markers()` lists the scene's markers; each goes through `MarkerGenerator` (see [Markers](#markers)), which skips outputs that already exist.
+
+In a `finally` block the claim is released (`_release_safely`: a release error is only logged, the stale-claim recovery cleans up later) and the scene is marked done for this run (`mark_done_this_run`), so it is never picked twice in one run even if Stash keeps matching it.
+
+The return value is `{success, elapsed_time, scene_id}` plus `skipped` or `interrupted` where applicable.
+
+### Path translation (`helpers/paths.py`)
+
+`translate_path()` maps the path Stash reports to the local path using `config.translations` (a sequence of `{'orig': ..., 'local': ...}`). Only prefixes match. When several entries share a prefix, the first candidate that exists on disk wins, so alternative mount points can be listed in order; if none exists the first candidate is returned. `is_excluded()` checks the untranslated path against `excluded_paths`. There is no cache: each call probes the filesystem.
+
+## Standalone modes
+
+`run_standalone()` builds one source per enabled mode. Each source is a lazy scan of the library that is started on first use and consumed batch by batch, so the library is scanned once per run and a permanently failing item cannot loop.
+
+| Source | Scan | Batch size | Item |
+|---|---|---|---|
+| Sprites | `sprite_discovery.iter_missing_sprites()` | `--sprite-batch-size` (25) | scene missing `<oshash>_sprite.jpg` or `<oshash>_thumbs.vtt` |
+| Previews | `preview_discovery.iter_missing_previews()` | `--preview-batch-size` (25) | scene missing `<oshash>.mp4` |
+| Markers | `marker_discovery.discover_missing_markers()`, grouped by scene, scene order shuffled | `marker_batch_size` scenes (50) | one marker; all markers of a scene stay in the same batch |
+
+**Sprite and preview scans** run on `stash_utils.iter_scenes_with_files()`: all scenes, 100 per page, sorted by id, starting at a random page and wrapping around, so nodes started together work in different places. Scenes are skipped when tagged `hashing_error_tag` or `media_error_tag()`, failed in this run, under `excluded_paths`, outside `--filemask`, or without an oshash. The first file with an oshash is used, and the item is yielded only if its translated file exists. `discover_missing_sprites(limit)`/`discover_missing_previews(limit)` are list wrappers around the generators.
+
+**Marker scan** pages through a `findSceneMarkers` GraphQL query (100 per page, id order). A marker is kept when any enabled output under `{marker_path}/markers/{oshash}/{int(seconds)}.{mp4,webp,jpg}` is missing, its path is not excluded and its translated file exists. Markers are not filtered by `--filemask` or error tags.
+
+**Loop:**
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                    Batch Processing Loop                     │
-│  1. Clean temp directories                                   │
-│  2. Discover scenes (random page selection)                  │
-│  3. Create thread pool                                       │
-│  4. Submit scenes to workers ──────────┐                     │
-│  5. Collect results                    │                     │
-│  6. Shutdown thread pool               │                     │
-│  7. Repeat or exit                     │                     │
-└────────────────────────────────────────┼────────────────────┘
-                                         │
-        ┌────────────────────────────────┘
-        │ (parallel workers)
-        ▼
-┌─────────────────────────────────────────────────────────────┐
-│                   Per-Scene Processing                       │
-│  • Translate file paths                                      │
-│  • Verify file exists                                        │
-│  • Claim scene (add tag)                                     │
-│  • TRY:                                                       │
-│    ├─ Generate phash                                         │
-│    ├─ Extract cover image                                    │
-│    ├─ Generate sprite sheet (if --generate-sprite)           │
-│    ├─ Generate preview video (if --generate-preview)         │
-│    └─ Generate marker media (if --generate-markers)          │
-│  • FINALLY:                                                  │
-│    └─ Release scene (remove tag)                             │
-└─────────────────────────────────────────────────────────────┘
+release stale claims
+loop until shutdown:
+    clean_tmp()
+    for each source not yet exhausted:
+        take the next batch from its scan (start the scan if needed)
+        on a Stash error: drop the scan (restarted next round), StashOutage backoff
+        empty batch: mark the source exhausted
+        run_batch(batch, worker, ..., warn_after=600 for sprites/previews, 300 for markers)
+    exit when every source is exhausted, on --once, or on shutdown
+    sleep batch_sleep seconds
+print run total, return exit code
 ```
 
-### High-Level Flow: Standalone Mode
+**Workers** (`process_sprite`, `process_preview`, `process_marker`):
+
+1. Dry run: print what would be done and return success.
+2. Sprite/preview: return `skipped` if the output now exists (another node made it since the scan).
+3. `claim_for_work(scene_id)`: return `skipped` if another node holds the scene. Claims are reference-counted per process: the first worker for a scene adds `hashing_tag`, later workers (other markers of the same scene) only increment the count. The lock also covers the Stash calls, so workers of one process never race each other.
+4. Generate. Sprite/preview failures are logged and tagged `media_error_tag()`; marker failures are logged to the console and error log only.
+5. `finally: release_work(scene_id)`; the last worker for the scene removes the tag. Release errors are only printed.
+
+## The batch runner
+
+`run_batch(items, worker, desc, unit, warn_after, vaapi_supported, vaapi_device)` is shared by `process_scene` and the three standalone workers:
+
+- creates a `ThreadPoolExecutor(max_workers=config.max_workers)` and submits every item as `worker(item, index, total, vaapi_supported, vaapi_device)`;
+- waits on each future in 0.5 s steps so a shutdown is noticed promptly; with `--verbose` it shows a tqdm bar;
+- prints `⏳ <Unit> #n still running after ...` once an item has run for `warn_after` seconds. This is only a notice: nothing can stop a running worker, so there is no per-item timeout; hangs are prevented by the timeouts on every subprocess and Stash request;
+- records each result in `statistics.batch_stats`: `success` counts as a success, `skipped`/`interrupted` as neither, anything else (including a worker exception) as a failure;
+- prints the batch summary;
+- on shutdown cancels queued futures and waits for in-flight workers, whose child processes are being terminated, so their claims are released and temp files removed.
+
+## Concurrency and resource limits
+
+| Level | Bound |
+|---|---|
+| Items in a batch | `max_workers` threads (`--max-workers`, default 4) |
+| Sprite frames (software path) and preview clips | an inner pool of `max_workers` threads per item, so up to `max_workers × max_workers` ffmpeg processes |
+| All child processes | `max_ffmpeg_procs` (0 = no cap), a semaphore in `ffmpeg_utils.run()` |
+| Low memory | when `MemAvailable` drops below `low_memory_mb` (default `None` = 10% of RAM, clamped to 1–4 GB; 0 disables) processes start one at a time; below half the threshold each start also waits up to 120 s for memory to return |
+| Batched GPU frame grabs | at most 2 processes at once (`_hw_slots`), 8/4/2 decoders per process for up to 1080p / 1440p / larger (2 when the size is unknown), each decoder single-threaded |
+
+The semaphore wait and the low-memory wait do not count toward a process's timeout, and both abort with `ShutdownRequested` on shutdown. The memory brake reads `/proc/meminfo`, so it is Linux-only.
+
+## Hardware acceleration
+
+### Encoder resolution at startup
+
+`_run()` resolves the hardware once:
+
+1. **Detect VAAPI** (`vaapi_utils.vaapi_available()`, skipped on Windows): try `/dev/dri/renderD*` (sorted), then `/dev/dri/card*`, running `vainfo --display drm --device <dev>` with a 5 s timeout. The first device whose output contains `VA-API version` and an H.264 `VAEntrypointEncSlice` entrypoint wins. Decode-only drivers are skipped, so a second GPU that can encode is still found.
+2. **Overrides.** `--vaapi` forces VAAPI on, `--novaapi` forces it off; otherwise `config.vaapi = False` turns it off and `True` uses the detection result. Forced on without a detected device, the device is `/dev/dri/renderD128`.
+3. **Startup test encode.** Auto-detected VAAPI must pass `health_check.check_vaapi_encoding()` (a 1-second `h264_vaapi` encode of a test pattern); if it fails, the run continues without VAAPI. VAAPI forced with `--vaapi` is not tested here; the health check reports it instead.
+4. **`hw_priority`.** When VAAPI is available and `nvenc` is on, `hw_priority = "nvenc"` drops VAAPI. With `"vaapi"` (default) VAAPI is used and NVENC is ignored.
+5. **CUDA decode** (`ffmpeg_utils.resolve_cuda_decode()`). Wanted when `cuda_decode = True`, or when it is `None` and `nvenc` is on. Never used while VAAPI is active. Enabled only if a test decode with GPU scaling of a generated clip succeeds. The result is the module flag `ffmpeg_utils.cuda_decode`, read by the sprite, preview, marker and phash code.
+
+The resulting `(vaapi_supported, vaapi_device)` pair is passed through `run_batch` to every worker and generator.
+
+### Encoder arguments
+
+All H.264 encodes take their options from two functions in `ffmpeg_utils`. Output is always 8-bit 4:2:0 at 640 px width with an even height.
+
+`h264_encode_args()` — CPU decode:
+
+| Encoder | Before `-i` | After `-i` |
+|---|---|---|
+| VAAPI | `-vaapi_device DEV` | `-vf format=nv12,hwupload,scale_vaapi=w=640:h=-2 -c:v h264_vaapi -global_quality 18` |
+| NVENC | | `-vf scale=640:-2,format=yuv420p -c:v h264_nvenc -cq:v 18 -preset p4` |
+| Software | | `-vf scale=640:-2,format=yuv420p -c:v libx264 -crf 18 -preset slow` |
+
+`h264_hw_decode_args()` — GPU decode and encode; returns `None` when `hw_decode` is off or no GPU path applies:
+
+| Encoder | Before `-i` | After `-i` |
+|---|---|---|
+| VAAPI | `-hwaccel vaapi -hwaccel_device DEV -hwaccel_output_format vaapi` | `-vf scale_vaapi=w=640:h=-2:format=nv12 -c:v h264_vaapi -global_quality 18` |
+| NVENC with CUDA decode | `-hwaccel cuda -hwaccel_output_format cuda` | `-vf scale_cuda=640:-2:format=nv12 -c:v h264_nvenc -cq:v 18 -preset p4` |
+
+### Rotation rule
+
+Phones store portrait video as landscape frames plus a rotation flag. ffmpeg applies the rotation only when frames pass through its software filter graph, so GPU scaling would produce sideways output. `probe_rotation()` reads the flag, and:
+
+- previews and marker clips of a rotated video skip GPU decode entirely;
+- sprite frames and internal phash frames of a rotated video are still GPU-decoded but scaled on the CPU (`gpu_scale = False`).
+
+### Sprites (`helpers/video_sprite_generator.py`)
+
+`generate_sprite()` → `take_screenshots()` → `create_sprite(interval, frames)`, with the temp directory removed in `finally`.
+
+- 81 frames at `i × duration / 81`, where the duration is the first video stream's own (`probe_video_duration`, capped by the container duration), so an audio track that runs past the picture does not push frames past its end.
+- Decoder: `self.hw_decode` is `'vaapi'` when VAAPI is in use, else `'cuda'` when CUDA decode is enabled, else `None`.
+- **GPU path** (CUDA, or VAAPI without fast seek): all frames through `hw_extract_frames()`, several per process, one seeked input each:
+
+  ```
+  ffmpeg -v error -y -init_hw_device vaapi=hw:DEV \
+    [-threads 1 -hwaccel vaapi -hwaccel_device hw -hwaccel_output_format vaapi -ss T_k -i IN] x N \
+    [-map k:v:0 -frames:v 1 -vf scale_vaapi=160:-2,hwdownload,format=bgr0 frame_k.png] x N
+  ```
+
+  CUDA uses `-init_hw_device cuda=hw[:cuda_device]` and `scale_cuda=160:-2:format=nv12,hwdownload,format=nv12`. With CPU scaling (rotated video) `-hwaccel_output_format` is left out and the filter is `scale=160:-2`. Files with more than one real video stream (or cover art first) are refused, because `-map k:v:0` might not pick the stream ffmpeg would choose. Any error drops the whole video to the software path.
+- **Software path**: one process per frame on a pool of `max_workers` threads: `ffmpeg -v error -y -ss T -i IN -frames:v 1 -vf scale=160:-2 -c:v png frame_NNN.png`. With `sprite_fast_seek` and frames more than 10 s apart, `-skip_frame nokey` is added (the tile is the next keyframe), with an exact grab when no keyframe follows. The per-frame VAAPI variants are only used in fast-seek mode; a VAAPI failure there switches the rest of the video to software.
+- Frames that ffmpeg could not produce (timestamp past the last decodable frame) are filled with the nearest earlier frame; the sprite fails only if no frame exists.
+- Assembly: a 9×9 grid sized from the first frame (160 px wide, height from the aspect ratio; LANCZOS only for frames of a different size), saved as JPEG, then the WebVTT file. Both go through `atomic_output`, sprite first.
+
+### Previews (`helpers/preview_video_generator.py`)
+
+`generate_preview()` → `generate_clips()` → `concatenate_clips()`.
+
+- **Plan:** `preview_clips` clips of `preview_clip_length` seconds, evenly spaced after `preview_skip_seconds`, based on the video stream's duration. A video too short for that gets one clip from the start of length `min(duration, clips × length)`.
+- **Clips** run on a pool of `max_workers` threads. Each is first tried with `h264_hw_decode_args()` when GPU decode applies (`hw_decode` on, a GPU encoder in use, no rotation flag); after the first GPU failure the rest of the video uses `h264_encode_args()`. `-ss` and `-t` are input options (before `-i`); as output options the decoder would run past the clip and VAAPI fails with ENOMEM (exit 244):
+
+  ```
+  ffmpeg -hwaccel vaapi -hwaccel_device DEV -hwaccel_output_format vaapi -ss S -t L -i IN \
+    -vf scale_vaapi=w=640:h=-2:format=nv12 -c:v h264_vaapi -global_quality 18 -an -y -loglevel error clip_NNN.mp4
+  ffmpeg -vaapi_device DEV -ss S -t L -i IN \
+    -vf format=nv12,hwupload,scale_vaapi=w=640:h=-2 -c:v h264_vaapi -global_quality 18 -an -y -loglevel error clip_NNN.mp4
+  ffmpeg -ss S -t L -i IN -vf scale=640:-2,format=yuv420p -c:v libx264 -crf 18 -preset slow -an -y -loglevel error clip_NNN.mp4
+  ```
+
+  With `preview_audio` on, `-an` becomes `-c:a aac -b:a 192k`.
+- A clip that fails, or has no video packets (`has_video_frames`), is left out; the preview is built from the clips that worked and fails only when none did.
+- **Concatenation** is a stream copy, with no second encode:
+
+  ```
+  ffmpeg -f concat -safe 0 -i clips.txt -c copy -y -loglevel error .partial-<pid>-<tid>-<oshash>.mp4
+  ```
+
+  renamed to `<oshash>.mp4` on success.
+
+### Markers (`helpers/marker_generator.py`)
+
+Outputs live in `{marker_path}/markers/{oshash}/` and are named after the marker time truncated to whole seconds. Two markers in the same second share a file name: whichever is generated first is kept, the other is skipped because the file exists. `generate_marker()` generates each enabled type that does not exist yet, each through `atomic_output`, and returns `{success, files, elapsed_time, error}`; `success` is true only when no enabled type failed.
+
+| Output | Setting | Command shape |
+|---|---|---|
+| `N.mp4` | `marker_preview_enabled`, `marker_preview_duration` (20 s) | `ffmpeg -y [in-opts] -ss S -t D -i IN [out-opts] -an -loglevel error OUT`, GPU decode first (not for rotated video), then `h264_encode_args()`; timeout 300 s |
+| `N.webp` | `marker_thumbnail_enabled`, `marker_thumbnail_duration` (5 s), `marker_thumbnail_fps` (12) | `ffmpeg -y -ss S -t D -i IN -vf scale=640:-2,fps=F -c:v libwebp -lossless 1 -q:v 70 -compression_level 6 -preset default -loop 0 OUT`; CPU only; timeout 180 s |
+| `N.jpg` | `marker_screenshot_enabled` | `ffmpeg -y -ss S -i IN -vframes 1 -q:v 2 OUT`; CPU only; timeout 60 s |
+
+## Internal phash backend
+
+`helpers/phash_generator.compute_phash(video_path, vaapi_device=None, hw=None, device=None, gpu_scale=None)` reimplements goimagehash's PerceptionHash, which Stash and the videohashes binary use, and takes frames the same way the binary does:
+
+1. Duration from ffprobe (container), rounded to two decimals as Stash does; 0 is rejected.
+2. 25 timestamps: `0.05 × duration + i × (0.90 × duration / 25)`.
+3. Each frame scaled to 160 px wide (`scale=160:-2`). Software command: `ffmpeg -ss T -i IN -frames:v 1 -vf scale=160:-2 -y -loglevel error frame.bmp` (timeout 60 s).
+4. Frames pasted into a 5×5 grid, resized to 64×64 with an exact reimplementation of nfnt/resize bilinear (integer coefficients and division, which PIL does not match).
+5. Grayscale `0.299R + 0.587G + 0.114B`, unnormalised 2D DCT-II, top-left 8×8 coefficients, median threshold, 64 bits MSB-first, returned as 16 hex characters.
+
+**Decoder choice:** VAAPI when a device is passed, else CUDA when `ffmpeg_utils.cuda_decode` is on, else software. `hw`/`device` override this (`hw='cpu'` forces software); `tools/phash_compare.py` uses that. GPU frames go through `hw_extract_frames()` (batched as for sprites). By default (`phash_gpu_scale = False`) frames are decoded on the GPU but scaled on the CPU, which gives the same pixels as a software grab; `phash_gpu_scale = True` scales on the GPU, which is faster but can change a few bits. Rotated videos always use CPU scaling.
+
+**Fallbacks:** any GPU error (codec not supported, several video streams, out of memory) makes that file use software decode. The first failure is printed (all of them with `--verbose`). After 5 GPU failures in a row the GPU is not used for phashes for the rest of the run; a success resets the count.
+
+## Stash client
+
+`stash_utils.stash` is a `_LazyStash`: it connects on first attribute access, so `--help`, `--version` and the health check work while Stash is down. The connection uses `stash_scheme`, `stash_host`, `stash_port` and, when set, `stash_api_key`.
+
+The underlying stashapi `StashInterface` is subclassed (`ResilientStashInterface`):
+
+- every request gets a timeout of `(10, 300)` seconds (connect, read); `per_page=-1` queries can be slow;
+- a response with a "database is locked" GraphQL error or HTTP 5xx raises `StashTemporaryError`;
+- connection errors, timeouts and `StashTemporaryError` are retried after 2, 5, 10 and 20 s (5 attempts over about 40 s); the wait aborts on shutdown;
+- other errors are raised at once.
+
+Longer outages reach the main loops, where `StashOutage` waits 10 s, doubling up to 300 s, before choosing the next batch, and gives up after 10 failures in a row (exit 1). A success resets it.
+
+Every write function (`claim_scene`, `release_scene`, `tag_scene_error`, `update_phash`, `update_cover`, `clear_error_tags`, `clear_hashing_tags`) only prints what it would do when `dry_run` is set.
+
+## Distributed coordination
+
+### Tags
+
+All tag ids are configuration (`config.py`), validated at startup by `check_tags()`: each must be set (not 0/None), distinct, and exist in Stash.
+
+| Setting | Meaning | Set by | Removed by |
+|---|---|---|---|
+| `hashing_tag` | scene is being processed (the claim) | `claim_scene`, `claim_for_work` | `release_scene`/`release_work`, `tag_scene_error`, stale-claim recovery, `--clear-hashing-tags` |
+| `hashing_error_tag` | bad oshash, file not found, phash failed | `tag_scene_error` | `--retry-errors`, `--clear-error-tags` |
+| `cover_error_tag` | cover extraction failed | `tag_scene_error` | same |
+| `media_error_tag` | sprite or preview failed; `None` = use `hashing_error_tag` | `tag_scene_error` | same |
+
+Integrated discovery excludes `hashing_tag`, `hashing_error_tag` and `cover_error_tag`; standalone sprite/preview scans skip `hashing_error_tag` and `media_error_tag()`.
+
+### Claiming and the remaining race
+
+Claiming is check-then-write, not atomic:
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                   Standalone Generation                      │
-│  1. Clean temp directories                                   │
-│  2. Discover missing media (sprites/previews/markers)        │
-│  3. Create thread pool                                       │
-│  4. Submit items to workers ────────────┐                    │
-│  5. Collect results                     │                    │
-│  6. Shutdown thread pool                │                    │
-│  7. Exit (no loop)                      │                    │
-└─────────────────────────────────────────┼───────────────────┘
-                                          │
-         ┌────────────────────────────────┘
-         │ (parallel workers)
-         ▼
-┌─────────────────────────────────────────────────────────────┐
-│              Per-Item Processing (No Tags)                   │
-│  • Translate file paths                                      │
-│  • Verify file exists                                        │
-│  • Generate media (sprite/preview/marker)                    │
-│  • No scene claiming/releasing                               │
-│  • Errors logged but don't affect other items                │
-└─────────────────────────────────────────────────────────────┘
+node A                              node B
+fetch random page (scene 7)         fetch random page (scene 7)
+is_scene_claimed(7) -> False        is_scene_claimed(7) -> False
+claim_scene(7)                      claim_scene(7)        <- both process scene 7
 ```
 
-### Thread Pool Architecture
+The random page keeps the chance of two nodes choosing the same scene low, the already-claimed check narrows the window to the time between that read and the claim write, and standalone scans start at random pages. A duplicate is harmless apart from wasted work: phash and cover writes are idempotent and media outputs are replaced atomically.
 
-```python
-# Main thread creates pool
-executor = ThreadPoolExecutor(max_workers=config.max_workers)
+### Stale-claim recovery
 
-# Submit scenes (non-blocking)
-futures = []
-for scene in scenes:
-    future = executor.submit(process_scene, scene, ...)
-    futures.append(future)
+A node that crashes, loses power or is force-quit leaves `hashing_tag` on its scenes. At the start of every run (both modes) `release_stale_claims()` removes claims older than `stale_claim_hours` (default 6; 0 disables). The claim's age is taken from the scene's `updated_at`, since claiming updates the scene; later updates only make a claim look newer, which errs on the safe side. `--status` shows the number of claims and the oldest one; `--clear-hashing-tags` releases all of them immediately.
 
-# Collect results (blocking)
-for future in futures:
-    try:
-        future.result()  # Raises if worker failed
-    except Exception as e:
-        print(f"Worker error: {e}")
+## Error handling and logging
 
-# Cleanup
-executor.shutdown(wait=True)
+### What happens on each failure
+
+| Failure | Tag | Effect |
+|---|---|---|
+| Invalid or missing oshash | `hashing_error_tag` | scene aborted before the claim |
+| File missing after translation | `hashing_error_tag` | scene aborted before the claim |
+| Claim failed | none | scene aborted, skipped for the rest of the run |
+| Phash failed (any file) | `hashing_error_tag` | scene fails, markers skipped, other steps run |
+| Cover failed | `cover_error_tag` | scene result unaffected |
+| Sprite or preview failed | `media_error_tag()` | scene fails (integrated) or item fails (standalone) |
+| Single preview clip failed | none | clip left out |
+| Marker failed | none | logged; in standalone mode the item fails |
+| Release failed | none | logged; stale-claim recovery releases it later |
+
+`tag_scene_error(scene_id, tag, message)` marks the scene failed for this run, adds the error tag and removes `hashing_tag`. If tagging fails (Stash unreachable), the run-scoped skip still keeps the scene out of later batches in this run.
+
+### Run-scoped skip
+
+`stash_utils` keeps two in-memory sets: scenes that failed (`mark_failed_this_run`) and scenes that were processed (`mark_done_this_run`). `skip_this_run()` checks both and is applied in integrated discovery; the standalone scans skip failed scenes. This stops a scene from being picked again and again when tagging fails, in a dry run (nothing is written), or when Stash keeps matching a processed scene.
+
+### Logging
+
+- **Console:** every failure is printed as `<ts> ❌ Scene N — <file> failed during <step>: <error>` (`log_scene_failure`, console only) or the marker equivalent. `--verbose` adds per-scene results, progress bars and the encoder choice; `--debug` adds step timing and ffmpeg command lines.
+- **Error log:** `error_log_path` (default `error_log.txt`, relative to the project). Lines come from `tag_scene_error` and `log_marker_failure`:
+
+  ```
+  [2026-12-05 14:32:15] Scene 12345: File not found after translation (stash: '/data/x.mp4', local: '/mnt/x.mp4')
+  [2026-12-05 14:33:42] Marker 678 — Marker at 95.0s: marker generation failed: MP4 preview failed: ...
+  ```
+
+  When the file exceeds `error_log_max_mb` (default 10; 0 disables) it is renamed to `<path>.1`, replacing any previous one. Writes are serialised by a lock within the process.
+- `ffmpeg_utils.error_detail()` turns a failed command into a short reason: the last stderr line, `timed out after Ns`, or the exit status/signal.
+
+## Shutdown, exit codes and run totals
+
+**Signals.** The first SIGINT or SIGTERM calls `ffmpeg_utils.request_shutdown()`: it sets `shutdown_event`, sends SIGTERM to every tracked child process group, and SIGKILL after 3 s to any that remain. Children run in their own session, so a Ctrl+C typed in the terminal reaches only Python. Inside workers, `run()` then raises `ShutdownRequested`; `finally` blocks release claims and remove temp files; the batch runner cancels queued items and waits for running ones. A second signal SIGKILLs all children, resets the terminal and calls `os._exit(130)` without cleanup: its claims are released by stale-claim recovery and its temp directory by the next run's dead-PID cleanup.
+
+**Timeouts.** Every child process has one: phash binary 300 s, cover grab 120 s per seek, sprite frame 120 s, batched GPU grab 180 s, preview clip and concatenation 300 s, marker MP4 300 s / WebP 180 s / JPG 60 s, internal phash frame 60 s, ffprobe 60 s, vainfo 5 s, health-check encodes 30 s.
+
+**Run total and exit codes.** `statistics.batch_stats` keeps per-batch and whole-run counts. At the end the run prints `📈 Run total: N succeeded, M failed in B batch(es), <duration>`.
+
+| Code | When |
+|---|---|
+| 0 | normal end |
+| 1 | missing required setting or invalid CLI value; health check or dry-run tag check failed; Stash unreachable after 10 attempts in a row; every attempted item failed (e.g. a missing mount); `--clear-hashing-tags` cancelled |
+| 130 | stopped by a signal |
+
+## Temporary files and atomic output
+
+- **Temp directory:** each process uses `<project>/.tmp/<hostname>-<pid>/` (`ffmpeg_utils.tmp_path()`). Per-item directories inside it are `screenshots_<oshash>`, `preview_temp_<oshash>` and `cover_temp_<oshash>`; the internal phash, the CUDA probe and the health check put single files there.
+- **Cleanup:** `clean_tmp()` runs before every batch. It removes this process's directory and the directories of dead processes on the same host (POSIX only), and leaves other live instances and other hosts sharing the project directory alone. At exit (`finally` in `main` and `atexit`) `clean_tmp(final=True)` also removes `.tmp` when it is empty. Each generator also removes its own directory when it finishes.
+- **Atomic output:** `atomic_output(final_path)` yields `.partial-<pid>-<thread id>-<name>` in the destination directory (same extension, so ffmpeg picks the right muxer). On success a missing or empty file is an error, otherwise it is renamed over the final path; on any error or interruption it is deleted. Used for sprites, VTT files, previews and marker media.
+
+## Module reference
+
+| Module | Responsibility |
+|---|---|
+| `phash_videohasher_main.py` | CLI (`apply_cli_args`), signal handling, `_run` (config check, GPU resolution, utility commands, health check, dispatch), `run_scenes`, `run_standalone`, standalone workers, `run_batch`, `StashOutage`, `show_status` |
+| `helpers/config_defaults.py` | `DEFAULTS` for optional settings, `REQUIRED` settings, `marker_path` default; applied on import |
+| `helpers/scene_discovery.py` | `discover_scenes()`: random page of scenes needing a phash |
+| `helpers/scene_processor.py` | `process_scene()`: phash, cover, sprite, preview, markers for one scene; `phash_from_binary_output()` |
+| `helpers/stash_utils.py` | lazy resilient Stash client; scene filters; claims (`claim_scene`, `is_scene_claimed`, `claim_for_work`/`release_work`, `release_stale_claims`, `stale_claims`); error tags (`tag_scene_error`, `media_error_tag`, `error_tags`, `check_tags`); run-scoped skip sets; error log; maintenance queries (`get_error_scenes`, `clear_error_tags`, `get_hashing_scenes`, `clear_hashing_tags`); `iter_scenes_with_files` |
+| `helpers/ffmpeg_utils.py` | `run()` (timeouts, process groups, process cap, low-memory brake), shutdown, `error_detail`, ffprobe helpers (duration, rotation, stream checks), encoder arguments, CUDA decode resolution, batched GPU frame extraction, `atomic_output`, temp directories |
+| `helpers/phash_generator.py` | internal phash backend |
+| `helpers/video_sprite_generator.py` | `VideoSpriteGenerator`: 9×9 sprite sheet and VTT |
+| `helpers/preview_video_generator.py` | `PreviewVideoGenerator`: clip-based preview video |
+| `helpers/marker_generator.py` | `MarkerGenerator`: marker MP4, WebP and JPG |
+| `helpers/sprite_discovery.py`, `preview_discovery.py` | lazy scans for scenes missing sprites / previews |
+| `helpers/marker_discovery.py` | paged scan for markers missing media |
+| `helpers/paths.py` | `translate_path`, `is_excluded` |
+| `helpers/vaapi_utils.py` | `vaapi_available()`: find a VAAPI device that can encode H.264 |
+| `helpers/health_check.py` | startup checks, VAAPI/NVENC test encodes |
+| `helpers/statistics.py` | `batch_stats`: batch summary, run total, run exit code |
+| `tools/phash_compare.py` | read-only comparison of phash methods (`select`, `run`, `report`, `export`): binary vs. internal with CPU, VAAPI and CUDA decode and CPU/GPU scaling |
+
+## Testing
+
+The tests are in `tests/`, mostly `unittest` classes plus some pytest-style tests (fixtures such as `monkeypatch`) in `test_scan_fixes.py`. Run them with pytest from the project directory; `python -m unittest discover` silently skips the pytest-style ones.
+
+```
+python -m pytest -q tests
 ```
 
-**Worker Count Considerations:**
-- Each worker processes one scene at a time
-- Each scene spawns 4 sub-threads for clip/frame extraction
-- Total threads: `max_workers * 5` (1 coordinator + 4 extractors)
-- Recommended: `max_workers = CPU_cores / 2`
+Every module imports `config`, so a `config.py` must be importable: each test file puts the project directory first on `sys.path`, so on a node the tests import that node's real `config.py` (elsewhere, point `PYTHONPATH` at a directory holding a copy of `config.py.example`). `tests/conftest.py` then points `config` at a closed local port, so the suite never reads or changes a real Stash: Stash calls are mocked in the tests, and one that is not fails instead. Tests that need real ffmpeg or a VAAPI device skip themselves when those are missing.
 
-## Hardware Acceleration
-
-The script supports three encoder paths, resolved once at startup and passed through the entire pipeline.
-
-### Encoder Priority Chain
-
-```
-config.vaapi_override (--vaapi / --novaapi)
-    │
-    ├── Forced ON  → use VAAPI regardless of detection
-    ├── Forced OFF → skip VAAPI
-    └── Not set:
-          config.vaapi == False → skip VAAPI
-          config.vaapi == True  → use auto-detection result
-
-          Then: if vaapi_supported AND config.nvenc AND config.hw_priority == "nvenc"
-                    → disable VAAPI, use NVENC instead
-
-Final order: VAAPI → NVENC → libx264 (software)
-```
-
-### Architecture Flow
-
-```
-Main Script                Scene Processor              Generators
-────────────               ───────────────              ──────────
-vaapi_available()  ────►   process_scene()  ────►      VideoSpriteGenerator
-    │                          │                            │
-    │ (once at startup)        │                            │    PreviewVideoGenerator
-    ▼                          ▼                            ▼
-(supported, device)    (pass both values)         (use device path)
-                                                       MarkerGenerator
-```
-
-### Benefits of Centralized Detection
-
-**Before (inefficient):**
-- Main: 1 call
-- Scene processor: 25 calls (per batch)
-- Sprite generator: 25 × 81 = 2,025 calls (per batch)
-- Preview generator: 25 × 2 = 50 calls (per batch)
-- **Total: 2,101 subprocess calls per batch!**
-
-**After (optimized):**
-- Main: 1 call
-- **Total: 1 subprocess call per batch!**
-- **2,100 fewer calls = significant performance gain**
-
-### FFmpeg Commands by Encoder
-
-**Sprite Frame Extraction (VAAPI):**
-```bash
-ffmpeg -hwaccel vaapi -hwaccel_output_format vaapi \
-  -vaapi_device /dev/dri/renderD128 \
-  -i input.mp4 -frames:v 1 \
-  -vf 'scale_vaapi=160:-2,hwdownload,format=bgr0' \
-  -c:v png frame.jpg
-```
-
-**Preview Clip Extraction (VAAPI):**
-```bash
-ffmpeg -vaapi_device /dev/dri/renderD128 \
-  -ss 30 -i input.mp4 -t 1 \
-  -vf 'format=nv12,hwupload,scale_vaapi=w=640:h=-2' \
-  -c:v h264_vaapi -global_quality 18 \
-  -an clip.mp4
-```
-
-**Preview Clip Extraction (NVENC):**
-```bash
-ffmpeg -ss 30 -i input.mp4 -t 1 \
-  -vf scale=640:-2 \
-  -c:v h264_nvenc -cq:v 18 -preset p4 \
-  -an clip.mp4
-```
-
-**Preview Clip Extraction (Software):**
-```bash
-ffmpeg -ss 30 -i input.mp4 -t 1 \
-  -vf scale=640:-2 \
-  -c:v libx264 -crf 18 -preset slow \
-  -an clip.mp4
-```
-
-**Preview Concatenation (VAAPI):**
-```bash
-ffmpeg -f concat -i clips.txt \
-  -vaapi_device /dev/dri/renderD128 \
-  -vf 'format=nv12,hwupload,scale_vaapi=w=640:h=-2' \
-  -c:v h264_vaapi -global_quality 18 \
-  -an preview.mp4
-```
-
-## Distributed Processing
-
-### Coordination Strategy
-
-Multiple systems can run simultaneously without explicit coordination:
-
-1. **Random Batch Selection** - Each system selects a random page
-   - Reduces probability of overlap
-   - Not foolproof (race condition window exists)
-
-2. **Scene Claiming** - Each scene tagged during processing
-   - Discovery query excludes claimed scenes
-   - Prevents duplicate work after claim
-   - Critical: Always release in finally block
-
-3. **Race Condition Window:**
-```
-Time    System A              System B
-────────────────────────────────────────
-T0      discover_scenes()
-T1      [scenes 1-25]         discover_scenes()
-T2      claim scene 1         [scenes 1-25]
-T3      process scene 1       claim scene 1  ← Race!
-T4      ...                   process scene 1 ← Duplicate work
-```
-
-**Mitigation:**
-- Window is very small (milliseconds)
-- Scene claiming happens before heavy work
-- Most scenes will be claimed before System B processes
-- Acceptable tradeoff for stateless coordination
-
-### Failure Recovery
-
-**Scene Stuck as "Processing":**
-- Scene has `hashing_tag` but no worker processing it
-- Caused by: Crash before finally block, power loss, kill -9
-- **Solution:** Manually remove tag from scene in Stash
-
-**Future Enhancement:**
-- Add timestamp to claiming
-- Automatically reclaim scenes claimed >1 hour ago
-
-## Error Handling
-
-### Error Classification
-
-1. **Critical Errors** (abort scene processing)
-   - File not found after translation
-   - Phash generation failure
-   - Sprite generation failure (if enabled)
-   - Preview generation failure (if enabled)
-
-2. **Non-Critical Errors** (log and continue)
-   - Cover image extraction failure
-   - Individual clip extraction failure (preview continues with fewer clips)
-
-### Error Tagging Strategy
-
-```python
-# Processing tag (temporary)
-hashing_tag = 15015          # "Currently processing"
-
-# Error tags (permanent until fixed)
-hashing_error_tag = 15018    # "Phash/sprite/preview failed"
-cover_error_tag = 15019      # "Cover extraction failed"
-```
-
-**Error State Machine:**
-```
-Unprocessed Scene
-    │
-    ▼
-[Claim] → hashing_tag added
-    │
-    ├─[Success]──► hashing_tag removed ──► Done
-    │
-    └─[Failure]──► hashing_tag removed
-                   error_tag added ──► Requires manual review
-```
-
-### Error Logging
-
-**error_log.txt Format:**
-```
-2026-02-05 14:32:15 ❌ Scene 12345 — video.mp4 failed during hashing: [Errno 2] No such file or directory
-2026-02-05 14:33:42 ❌ Scene 67890 — movie.mkv failed during preview generation: FFmpeg failed to concatenate clips
-```
-
-**Logging Locations:**
-- Console output (with timestamps and emojis)
-- error_log.txt (persistent log file)
-- Stash tags (searchable in UI)
-
-## Performance Optimizations
-
-### 1. VAAPI Detection Optimization
-- **Before:** 2,100+ subprocess calls per batch
-- **After:** 1 subprocess call per batch
-- **Gain:** ~10-15 seconds per batch
-
-### 2. Parallel Frame Extraction
-```python
-# Sprite: 81 frames extracted in parallel (4 workers)
-# Preview: 15 clips extracted in parallel (4 workers)
-with ThreadPoolExecutor(max_workers=4) as executor:
-    futures = [executor.submit(extract, i) for i in range(count)]
-```
-
-### 3. Path Translation Caching
-- Translations applied once per scene
-- Result used for all operations
-- Avoids repeated string operations
-
-### 4. Temporary Directory Management
-- Each operation uses unique temp dir (prevents conflicts)
-- Cleaned up in finally blocks
-- Startup cleanup removes leftover dirs
-
-### 5. Progressive JPEG/PNG
-- Thumbnails saved with minimal quality settings
-- Reduces I/O overhead
-- Final sprite assembled with LANCZOS resampling
-
-### Benchmarking Results
-
-**Single Scene (Intel i5-8400, VAAPI enabled):**
-- Phash: ~3-5 seconds
-- Cover: ~1 second
-- Sprite (81 frames): ~8-12 seconds with VAAPI, ~15-20 without
-- Preview (15 clips): ~10-15 seconds with VAAPI, ~20-30 without
-- **Total: ~22-33 seconds with VAAPI, ~39-56 without**
-
-**Batch of 25 Scenes (4 workers):**
-- With VAAPI: ~3-5 minutes
-- Without VAAPI: ~6-10 minutes
-- **VAAPI provides ~40-50% improvement**
-
-## Future Enhancements
-
-### Planned Features
-1. **Scene claim timeout** - Auto-reclaim stuck scenes after >1 hour
-2. **Progress persistence** - Resume after crash
-3. **Adaptive batch sizing** - Adjust based on error rate
-4. **Health metrics** - Prometheus/Grafana integration
-
-### Known Limitations
-1. **Race condition** - Random page selection not perfect (mitigated by scene claiming)
-2. **excluded_paths pagination** - Excluded scenes are counted in total/page calculation; a page may return fewer scenes than expected if many are excluded
-3. **Windows VAAPI** - No VAAPI support on Windows; use NVENC instead
-
----
-
-For more information, see [README.md](README.md) or open an issue on GitHub.
+| File | Covers |
+|---|---|
+| `test_phash_algorithm.py` | hash format, determinism and similarity; nfnt resize |
+| `test_gpu_phash.py` | VAAPI detection (encode entrypoint, dropped device); internal phash with rotation, multi-stream files and repeated GPU failures; binary backend without numpy |
+| `test_media_generation.py` | sprites, previews and markers on synthetic clips; rotation; standalone claiming and random-start scans |
+| `test_preview_generator.py` | clip start times, duration parsing |
+| `test_scene_selection.py` | multi-file phashes, once-per-run, `media_error_tag`, filters and filemask, `check_tags`, batch-size flags |
+| `test_excluded_paths.py`, `test_failed_this_run.py` | `excluded_paths`, oshash validation, run-scoped skip |
+| `test_stash_resilience.py` | request timeouts and retries (against fake sessions), main-loop backoff, `run_batch` results, claim/release failures, dry-run single batch |
+| `test_scan_fixes.py` | dry run, CLI overrides, path translation, filemask regex, `run()` wrapper, `atomic_output`, short-video plan |
+| `test_enhancements.py` | stale claims, `--clear-hashing-tags` confirmation, `--status`, run totals and exit code, batched VAAPI sprite frames, fast seek |
+| `test_statistics.py` | batch and run statistics |

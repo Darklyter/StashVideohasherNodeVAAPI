@@ -6,7 +6,11 @@
 #   - request_shutdown: flips the global shutdown flag and terminates running children
 #   - atomic_output():  write to a temp name, rename into place only on success
 #   - tmp_path():       per-process temp directory under <project>/.tmp
-#   - h264_encode_args: the one place that decides VAAPI / NVENC / software encode options
+#   - h264_encode_args / h264_hw_decode_args: encoder options (VAAPI / NVENC / libx264)
+#                       with CPU or GPU decode
+#   - hw_extract_frames / resolve_cuda_decode: batched VAAPI / CUDA frame grabs
+#   - low-memory brake and max_ffmpeg_procs cap, applied to every child process
+#   - probe_* helpers:  durations, rotation, frame size, stream layout
 
 import atexit
 import contextlib

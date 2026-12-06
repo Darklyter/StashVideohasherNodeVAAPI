@@ -1,20 +1,29 @@
 #!/usr/bin/env python3
-# tools/phash_compare.py
-#
-# Read-only comparison of phash methods. Nothing is written to Stash or to the
-# generated folders: videos are only read and hashed.
-#
-#   select  pick a codec/resolution-balanced sample of scenes that already have a phash
-#   run     hash every sampled scene with every method available on this machine
-#   report  summarise one or more result files
-#
-# Methods:
-#   binary            the videohashes binary (baseline)
-#   cpu               internal backend, software decode and scale
-#   vaapi-cpuscale    internal, VAAPI decode, CPU scale
-#   vaapi-gpuscale    internal, VAAPI decode, GPU scale
-#   cudaN-cpuscale    internal, CUDA decode on GPU N, CPU scale
-#   cudaN-gpuscale    internal, CUDA decode on GPU N, GPU scale
+"""
+tools/phash_compare.py
+
+Read-only comparison of phash methods. Nothing is written to Stash or to the
+generated folders: videos are only read and hashed. Needs numpy and scipy (the
+internal backend is imported at load), whichever methods are compared.
+
+  select  pick a codec/resolution-balanced sample of scenes that already have a phash
+  run     hash every sampled scene with every method available on this machine
+  report  summarise one or more result files
+  export  print a compact one-line-per-scene dump, for moving results between machines
+
+Methods:
+  binary            the videohashes binary (baseline)
+  cpu               internal backend, software decode and scale
+  vaapi-cpuscale    internal, VAAPI decode, CPU scale
+  vaapi-gpuscale    internal, VAAPI decode, GPU scale
+  cudaN-cpuscale    internal, CUDA decode on GPU N, CPU scale
+  cudaN-gpuscale    internal, CUDA decode on GPU N, GPU scale
+
+Example:
+  python tools/phash_compare.py select --out sample.json
+  python tools/phash_compare.py run --ids sample.json --out results.jsonl
+  python tools/phash_compare.py report results.jsonl
+"""
 
 import argparse
 import collections
@@ -245,7 +254,7 @@ def cmd_export(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest='command', required=True)
     p = sub.add_parser('select')
     p.add_argument('--count', type=int, default=110)
