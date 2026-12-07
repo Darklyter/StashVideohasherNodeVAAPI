@@ -255,8 +255,8 @@ image_workers    = None
 #              version of the Stash release, so hashes match exactly, and about 3x faster
 #              than "python". Images Go cannot decode are hashed the "python" way.
 #              Other platforms or Stash releases: sh tools/imagephash/build.sh (Go 1.21+).
-#   "python" — numpy/Pillow, copying Stash's steps: about 1 in 300 images is 2 bits off,
-#              because Go's own JPEG decoder rounds a little differently
+#   "python" — numpy/Pillow, copying Stash's steps: about 1 in 300 images is 2 bits off
+#              Stash v0.32's, because Go's JPEG decoder changed after Go 1.25
 image_phash_backend   = "auto"
 image_phash_go_binary = r".\bin\imagephash-windows.exe" if windows else "./bin/imagephash-linux"
 # JPEG phash from a 1/8-size decode: ~25x faster on large images, but about 1 in 10
