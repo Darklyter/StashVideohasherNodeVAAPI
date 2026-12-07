@@ -70,10 +70,19 @@ def free_gb(path):
     return shutil.disk_usage(path).free / 1024 ** 3
 
 
+def phash_backend():
+    """image_phash_backend, lower case: "python" or "go"."""
+    return str(config.image_phash_backend or "python").strip().lower()
+
+
 def job_payload(job):
     """What a worker process needs for a job: local paths instead of Stash paths."""
+    go = phash_backend() == "go"
     payload = {"image_id": job["image_id"], "file_id": job["file_id"], "phash": job["phash"],
-               "thumb_path": job["thumb_path"], "fast": bool(config.image_fast_decode),
+               "thumb_path": job["thumb_path"],
+               "fast": bool(config.image_fast_decode) and not go,
+               "backend": "go" if go else "python",
+               "go_binary": os.path.abspath(config.image_phash_go_binary) if go else None,
                "dry_run": bool(config.dry_run),
                "zip_path": None, "member": None, "file_path": None}
     zip_stash = job.get("zip_stash_path")

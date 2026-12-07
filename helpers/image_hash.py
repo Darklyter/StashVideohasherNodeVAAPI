@@ -22,6 +22,10 @@
 #   - Go ignores EXIF orientation, so the phash does too.
 #   - fast=True decodes JPEGs at 1/8 size first (libjpeg DCT scaling): about 25x
 #     faster on large images, but about 1 in 10 hashes differ from Stash by 2-4 bits.
+#   - The remaining 2-bit misses come from Go's own JPEG decoder (it changed between
+#     Go 1.25 and 1.27, so even Stash builds differ). image_phash_backend = "go"
+#     hands the phash to tools/imagephash instead: Stash's code, built with the Go
+#     version of the Stash release (231/231 exact against Stash v0.32.0). See GoHasher.
 #
 # Thumbnails: Stash writes <thumbnails>/<md5[0:2]>/<md5[2:4]>/<md5>_640.jpg for
 # images larger than 640 px on either side, using vips (Q=70, metadata stripped,
@@ -33,6 +37,8 @@ import io
 import math
 import os
 import signal
+import struct
+import subprocess
 import threading
 import time
 import zipfile
@@ -231,6 +237,104 @@ def thumbnail_jpeg(data):
     return out.getvalue()
 
 
+# ─────────────────────────────────────────────
+# Go helper (image_phash_backend = "go")
+# ─────────────────────────────────────────────
+class GoHelperError(RuntimeError):
+    """The Go helper could not be started or stopped answering."""
+
+
+class GoHasher:
+    """
+    One `imagephash -serve` process, kept for the life of a worker process. Each
+    request is a 4-byte big-endian length and the encoded image; the answer is one
+    line: "OK <hex>", "FORMAT <msg>" (Go has no decoder for it) or "ERR <msg>".
+    The helper exits when its stdin closes, so it goes away with the worker.
+    """
+
+    def __init__(self, binary):
+        self.binary = binary
+        self.proc = None
+
+    def _start(self):
+        # One core per worker, like the Python hasher: the pool size already
+        # accounts for the CPUs
+        env = dict(os.environ, GOMAXPROCS="1")
+        try:
+            self.proc = subprocess.Popen([self.binary, "-serve"], stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE, env=env)
+        except OSError as e:
+            raise GoHelperError(f"could not start the Go helper {self.binary}: {e}") from e
+
+    def close(self):
+        proc, self.proc = self.proc, None
+        if proc is None:
+            return
+        for stream in (proc.stdin, proc.stdout):
+            try:
+                stream.close()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+    def phash(self, data):
+        """(kind, value): ("OK", 16-char hex), ("FORMAT", message) or ("ERR", message)."""
+        for attempt in (1, 2):
+            if self.proc is None or self.proc.poll() is not None:
+                self.close()
+                self._start()
+            try:
+                self.proc.stdin.write(struct.pack(">I", len(data)))
+                self.proc.stdin.write(data)
+                self.proc.stdin.flush()
+                line = self.proc.stdout.readline()
+            except OSError:
+                line = b""
+            if line:
+                kind, _, value = line.decode("utf-8", "replace").strip().partition(" ")
+                if kind == "OK" and len(value) == 16:
+                    return kind, value.lower()
+                if kind in ("FORMAT", "ERR"):
+                    return kind, value
+                self.close()
+                raise GoHelperError(f"unexpected answer from the Go helper: {line[:200]!r}")
+            # The helper died (killed, out of memory): start a new one and retry once
+            code = self.proc.poll() if self.proc else None
+            self.close()
+            if attempt == 2:
+                raise GoHelperError(f"the Go helper stopped (exit code {code})")
+
+
+_go_hasher = None
+
+
+def _go(binary):
+    global _go_hasher
+    if _go_hasher is None or _go_hasher.binary != binary:
+        if _go_hasher is not None:
+            _go_hasher.close()
+        _go_hasher = GoHasher(binary)
+    return _go_hasher
+
+
+def phash_for_job(data, job):
+    """The phash for a worker job: the Go helper when job["backend"] == "go", else Python."""
+    if job.get("backend") != "go":
+        return phash_image(data, fast=job.get("fast", False))
+    kind, value = _go(job["go_binary"]).phash(data)
+    if kind == "OK":
+        return value
+    # Go cannot decode it (Stash would convert it with ffmpeg, or fail): Pillow
+    # decodes more formats and damaged files, so hash it the Python way
+    try:
+        return phash_image(data)
+    except Exception as e:
+        raise ValueError(f"Go: {value}; Python: {type(e).__name__}: {e}") from e
+
+
 def write_atomic(path, data):
     """Write a file so readers (Stash) never see a partial one."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -346,7 +450,7 @@ def process_image(job):
     """
     Do one image's work. `job` keys: image_id, file_id, zip_path, member, file_path,
     phash (bool), thumb_path (str or None), fast (bool), dry_run (bool: make the
-    thumbnail but do not write it).
+    thumbnail but do not write it), backend ("python" or "go") and go_binary.
     Returns a dict: image_id, file_id, phash, phash_error, thumb ('written' / 'exists' /
     'skipped' / 'dry-run' / 'no-space' / None), thumb_error, seconds. Never raises.
     'no-space': the disk (or quota) is full, which is not the image's fault.
@@ -367,7 +471,7 @@ def process_image(job):
 
     if job.get("phash"):
         try:
-            result["phash"] = phash_image(data, fast=job.get("fast", False))
+            result["phash"] = phash_for_job(data, job)
         except Exception as e:
             result["phash_error"] = f"{type(e).__name__}: {e}"
 

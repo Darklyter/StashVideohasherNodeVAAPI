@@ -271,9 +271,17 @@ With `--once`, a run does one scene batch, plus one image batch in `alternate` m
 - **Finding work.** Stash can't filter images by "has no phash", so each node reads the library page by page in id order, starting at a random place. A page of 1,000 images takes about 0.2 s, so a full pass over a big library takes a few hours of queries. With `--path-filter`, the node instead lists the matching galleries (one query) and then searches images outside galleries by path.
 - **Galleries are the unit of work.** The node tags the gallery "In Process" (one write for all its images), reads its images straight out of the zip (or the folder) over the network, and stores the results in a few batched requests. Images that are in no gallery are done in small groups without a claim.
 - **Workers.** Hashing runs in worker processes: CPU cores − 1 by default, at most one per 1.5 GB of available memory (`image_workers` to set it). Images over 40 MP count as two or more workers while they run, so a gallery of 100 MP photos can't run the machine out of memory.
-- **Same results as Stash.** The phash follows Stash's decoder step for step. Checked against 231 images Stash hashed itself (0.7–108 MP): 230 identical, 1 off by 2 bits. Thumbnails go where Stash looks for them, `<generated>/thumbnails/<md5[0:2]>/<md5[2:4]>/<md5>_640.jpg`, at JPEG quality 70 with metadata stripped, like Stash's own. GIFs and animated WebPs get no thumbnail, as in Stash. Stash doesn't record which WebPs are animated, so each run reads an animated WebP's file again to find out (its phash is stored the first time).
+- **Same results as Stash.** The phash follows Stash's decoder step for step. Checked against 231 images Stash hashed itself (0.7–108 MP): 230 identical, 1 off by 2 bits. For exact matches, use the Go helper (below). Thumbnails go where Stash looks for them, `<generated>/thumbnails/<md5[0:2]>/<md5[2:4]>/<md5>_640.jpg`, at JPEG quality 70 with metadata stripped, like Stash's own. GIFs and animated WebPs get no thumbnail, as in Stash. Stash doesn't record which WebPs are animated, so each run reads an animated WebP's file again to find out (its phash is stored the first time).
 - **Failures.** An image whose phash fails gets `hashing_error_tag`, and one whose thumbnail fails gets `media_error_tag`. Each goes on the image, not the gallery, so one bad file doesn't flag a whole set.
 - **Disk space.** Thumbnails average about 30 KB, so a library of tens of millions of images needs over a terabyte for them, on the same disk as Stash's other generated files. Before each image batch, and once a minute during one, the node checks the free space where thumbnails go. Below `image_thumbnail_min_free_gb` (default 20 GB) it stops making thumbnails for the rest of the run, says so once, and carries on with phashes. A write that fails because the disk is full stops thumbnails the same way, and the image is not error-tagged.
+
+**Exact hashes: the Go helper.** About 1 image in 300 gets a phash 2 bits off Stash's, because Go's own JPEG decoder rounds a little differently from Pillow's. That doesn't matter for finding duplicates (Stash treats hashes up to about 8 bits apart as matches), but if you want hashes identical to Stash's, set `image_phash_backend = "go"`. It is also about 3 times faster: on sloth, 0.8 s per image instead of 2.6 s for 26 MP photos, and 0.017 s instead of 0.055 s for 0.5 MP ones. The phash is then computed by `tools/imagephash`, a small Go program that runs Stash's own decoding and hashing code. It is built with the same Go version as your Stash release, because the decoder changed between Go versions: built with Go 1.25.9, it matched all 231 reference images from Stash v0.32.0. Build it once with any Go 1.21 or newer (the right toolchain is downloaded automatically):
+
+```bash
+sh tools/imagephash/build.sh      # writes bin/imagephash-linux and bin/imagephash-windows.exe
+```
+
+Copy the binary to each node's `bin/` folder; nodes don't need Go installed. The health check at startup checks that it runs. Images Go can't decode (Stash converts those with ffmpeg) are hashed the Python way instead. Thumbnails are still made in Python, since Stash makes them with vips or ffmpeg, not Go. For a different Stash release, build with its Go version (from its `docker/compiler/Dockerfile`): `GO_TOOLCHAIN=go1.27.4 sh tools/imagephash/build.sh`.
 
 `image_fast_decode = True` hashes JPEGs from a 1/8-size decode: about 25 times faster on large photos, but about 1 in 10 hashes then differ from Stash's by 2–4 bits. That's fine for finding duplicates, but those hashes aren't identical to Stash's.
 
@@ -419,7 +427,9 @@ Files go to `{marker_path}/markers/{oshash}/{seconds}.{mp4,webp,jpg}`, where `{s
 | `image_paths` | `[]` | Only images under these Stash path prefixes (`[]` = all); `excluded_paths` apply too |
 | `image_batch_size` | `20` | Galleries per image batch |
 | `image_workers` | `None` | Worker processes; `None` = CPU cores − 1, at most one per 1.5 GB of available memory |
-| `image_fast_decode` | `False` | JPEG phash from a 1/8-size decode: much faster, about 1 in 10 hashes 2–4 bits off Stash's |
+| `image_phash_backend` | `"python"` | `"python"`, or `"go"` for hashes identical to Stash's (the Go helper, see above) |
+| `image_phash_go_binary` | `./bin/imagephash-linux` | The Go helper (`.\bin\imagephash-windows.exe` on Windows) |
+| `image_fast_decode` | `False` | JPEG phash from a 1/8-size decode: much faster, about 1 in 10 hashes 2–4 bits off Stash's (`"python"` backend only) |
 | `image_thumbnail_path` | `<generated>/thumbnails` | Stash's thumbnails folder; defaults to `thumbnails/` beside `preview_path` |
 | `image_thumbnail_min_free_gb` | `20` | Stop thumbnails for the rest of the run when that disk has less free space than this (0 = no check); phashes continue |
 
@@ -538,6 +548,7 @@ python tools/phash_compare.py report results.jsonl
 ```bash
 python tools/image_phash_compare.py --limit 0 --thumbnails     # every image with a phash, thumbnail sizes too
 python tools/image_phash_compare.py --path /data/galleries --fast
+python tools/image_phash_compare.py --go                       # the Go helper too, with the time each way takes
 ```
 
 **Run the tests.** The tests need pytest and a `config.py` on the import path (a copy of `config.py.example` will do). Tests that need real ffmpeg or a VAAPI device skip themselves when those aren't available.
@@ -555,7 +566,7 @@ For how the code fits together, see [ARCHITECTURE.md](ARCHITECTURE.md). For rele
 MIT, see [LICENSE](LICENSE).
 
 - [Stash](https://github.com/stashapp/stash), the media organizer this was built for
-- [goimagehash](https://github.com/corona10/goimagehash), the perceptual hash algorithm the internal backend and the image phash implement
+- [goimagehash](https://github.com/corona10/goimagehash), the perceptual hash algorithm the internal backend and the image phash implement, and that the Go image helper runs
 - [Peolic's videohashes](https://github.com/peolic/videohashes), the default phash binary
 - Everyone who filed bugs and tested fixes
 

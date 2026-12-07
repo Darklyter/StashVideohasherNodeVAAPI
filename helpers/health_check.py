@@ -178,6 +178,26 @@ def check_image_support():
     except ImportError as e:
         return False, f"Missing dependency: {e} — run: pip install numpy scipy Pillow"
 
+def check_image_phash_backend():
+    """image_phash_backend = "go": the helper exists, runs and reports its version."""
+    backend = str(config.image_phash_backend or "python").strip().lower()
+    if backend == "python":
+        return True, "Python (numpy/Pillow)"
+    if backend != "go":
+        return False, f'image_phash_backend must be "python" or "go", not {config.image_phash_backend!r}'
+    binary = os.path.abspath(config.image_phash_go_binary)
+    if not os.path.exists(binary):
+        return False, (f"Go helper not found: {binary} — build it with tools/imagephash/build.sh "
+                       f"(see README), or set image_phash_backend = \"python\"")
+    try:
+        done = subprocess.run([binary, "-version"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f"Go helper does not run: {binary}: {e}"
+    if done.returncode != 0 or not done.stdout.startswith("imagephash "):
+        return False, f"Go helper does not run: {binary}: {(done.stderr or done.stdout).strip()[:200]}"
+    note = " (image_fast_decode is ignored with it)" if config.image_fast_decode else ""
+    return True, done.stdout.strip() + note
+
 def run_health_check(vaapi_device=None, media=None):
     """Run all health checks and return results. `media`: see check_output_paths."""
     checks = [
@@ -190,6 +210,8 @@ def run_health_check(vaapi_device=None, media=None):
     ]
     if config.generate_image_phash or config.generate_image_thumbnails:
         checks.append(("Image Support", check_image_support))
+    if config.generate_image_phash:
+        checks.append(("Image PHash Backend", check_image_phash_backend))
 
     if vaapi_device:
         checks.append(("VAAPI Device", lambda: check_vaapi_device(vaapi_device)))
