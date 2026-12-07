@@ -55,6 +55,9 @@ screenshots*/
 *.vtt
 bin/*
 !bin/.gitkeep
+# The Go image phash helper ships with the script (tools/imagephash/build.sh)
+!bin/imagephash-linux
+!bin/imagephash-windows.exe
 
 # Logs and error files
 error_log.txt

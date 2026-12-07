@@ -208,6 +208,84 @@ class TestPayloadAndHealthCheck(unittest.TestCase):
         self.assertFalse(any("Image PHash Backend" in n for n in names))
 
 
+@unittest.skipIf(os.name == "nt", "the fake helpers are #! scripts")
+class TestAutoBackend(unittest.TestCase):
+    """image_phash_backend = "auto": Go when the helper runs here, else Python."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.cache = patch.dict(image_processor._go_helper_checked, clear=True)
+        self.cache.start()
+
+    def tearDown(self):
+        self.cache.stop()
+        import shutil
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def helper(self, body):
+        path = os.path.join(self.dir, "imagephash")
+        with open(path, "w") as f:
+            f.write(f"#!/bin/sh\n{body}\n")
+        os.chmod(path, 0o755)
+        return path
+
+    def backend(self, binary, fast=False, setting="auto"):
+        with patch.object(config, "image_phash_backend", setting), patch.object(config, "image_fast_decode", fast), \
+                patch.object(config, "image_phash_go_binary", binary):
+            return image_processor.phash_backend(), health_check.check_image_phash_backend()
+
+    def test_a_working_helper_is_used(self):
+        backend, (ok, message) = self.backend(self.helper('echo "imagephash 1.0.0 (go1.25.9)"'))
+        self.assertEqual(backend, "go")
+        self.assertTrue(ok)
+        self.assertIn("auto: Go helper, imagephash 1.0.0", message)
+
+    def test_a_missing_helper_means_python(self):
+        backend, (ok, message) = self.backend(os.path.join(self.dir, "nope"))
+        self.assertEqual(backend, "python")
+        self.assertTrue(ok)
+        self.assertIn("not found", message)
+
+    def test_a_helper_that_does_not_run_means_python(self):
+        # e.g. the Linux amd64 binary on ARM: it exists but cannot run
+        path = os.path.join(self.dir, "imagephash")
+        with open(path, "wb") as f:
+            f.write(b"\x7fELF not really")
+        os.chmod(path, 0o755)
+        backend, (ok, message) = self.backend(path)
+        self.assertEqual(backend, "python")
+        self.assertTrue(ok)
+        self.assertIn("not usable", message)
+
+    def test_a_helper_that_answers_wrongly_means_python(self):
+        self.assertEqual(self.backend(self.helper("echo hello"))[0], "python")
+
+    def test_fast_decode_means_python(self):
+        backend, (ok, message) = self.backend(self.helper('echo "imagephash 1.0.0"'), fast=True)
+        self.assertEqual(backend, "python")
+        self.assertIn("image_fast_decode", message)
+
+    def test_the_helper_is_checked_once(self):
+        counter = os.path.join(self.dir, "count")
+        binary = self.helper(f'echo x >> {counter}; echo "imagephash 1.0.0"')
+        for _ in range(3):
+            self.backend(binary)
+        self.assertEqual(len(open(counter).read().split()), 1)
+
+    def test_payload_follows_auto(self):
+        binary = self.helper('echo "imagephash 1.0.0"')
+        with patch.object(config, "image_phash_backend", "auto"), patch.object(config, "image_fast_decode", False), \
+                patch.object(config, "image_phash_go_binary", binary):
+            payload = image_processor.job_payload(dict(TestPayloadAndHealthCheck.JOB))
+        self.assertEqual(payload["backend"], "go")
+        self.assertEqual(payload["go_binary"], binary)
+
+    def test_explicit_go_still_fails_the_health_check_without_a_helper(self):
+        backend, (ok, _) = self.backend(os.path.join(self.dir, "nope"), setting="go")
+        self.assertEqual(backend, "go")
+        self.assertFalse(ok)
+
+
 @unittest.skipUnless(os.path.exists(REAL_HELPER), "Go helper not built (tools/imagephash/build.sh)")
 class TestRealHelper(unittest.TestCase):
     def setUp(self):

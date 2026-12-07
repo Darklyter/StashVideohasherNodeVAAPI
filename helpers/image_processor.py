@@ -16,6 +16,7 @@
 
 import os
 import shutil
+import subprocess
 import time
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor, FIRST_COMPLETED, wait as wait_futures
@@ -70,9 +71,44 @@ def free_gb(path):
     return shutil.disk_usage(path).free / 1024 ** 3
 
 
+_go_helper_checked = {}
+
+
+def go_helper_version(binary=None):
+    """
+    The Go helper's version line, or (None, reason) when it is missing or does not
+    run on this machine (e.g. the Linux binary on ARM or macOS). Checked once per path.
+    Returns (version, None) or (None, reason).
+    """
+    binary = os.path.abspath(binary or config.image_phash_go_binary)
+    if binary not in _go_helper_checked:
+        if not os.path.isfile(binary):
+            found = (None, f"not found: {binary}")
+        else:
+            try:
+                done = subprocess.run([binary, "-version"], capture_output=True, text=True, timeout=10)
+                if done.returncode == 0 and done.stdout.startswith("imagephash "):
+                    found = (done.stdout.strip(), None)
+                else:
+                    found = (None, f"{binary}: {(done.stderr or done.stdout).strip()[:200] or 'no version'}")
+            except (OSError, subprocess.TimeoutExpired) as e:
+                found = (None, f"{binary}: {e}")
+        _go_helper_checked[binary] = found
+    return _go_helper_checked[binary]
+
+
 def phash_backend():
-    """image_phash_backend, lower case: "python" or "go"."""
-    return str(config.image_phash_backend or "python").strip().lower()
+    """
+    The image phash backend this run uses: "go" or "python". image_phash_backend
+    "auto" (the default) means the Go helper when it runs here and image_fast_decode
+    is off, else Python.
+    """
+    setting = str(config.image_phash_backend or "auto").strip().lower()
+    if setting == "auto":
+        if config.image_fast_decode:
+            return "python"
+        return "go" if go_helper_version()[0] else "python"
+    return "go" if setting == "go" else "python"
 
 
 def job_payload(job):

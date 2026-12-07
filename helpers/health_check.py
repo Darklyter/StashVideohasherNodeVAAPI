@@ -179,12 +179,20 @@ def check_image_support():
         return False, f"Missing dependency: {e} — run: pip install numpy scipy Pillow"
 
 def check_image_phash_backend():
-    """image_phash_backend = "go": the helper exists, runs and reports its version."""
-    backend = str(config.image_phash_backend or "python").strip().lower()
+    """image_phash_backend: "go" needs a helper that runs; "auto" reports which one it picked."""
+    backend = str(config.image_phash_backend or "auto").strip().lower()
     if backend == "python":
         return True, "Python (numpy/Pillow)"
+    if backend == "auto":
+        from helpers.image_processor import go_helper_version
+        if config.image_fast_decode:
+            return True, "auto: Python (image_fast_decode is on)"
+        version, reason = go_helper_version()
+        if version:
+            return True, f"auto: Go helper, {version}"
+        return True, f"auto: Python (Go helper not usable: {reason})"
     if backend != "go":
-        return False, f'image_phash_backend must be "python" or "go", not {config.image_phash_backend!r}'
+        return False, f'image_phash_backend must be "auto", "go" or "python", not {config.image_phash_backend!r}'
     binary = os.path.abspath(config.image_phash_go_binary)
     if not os.path.exists(binary):
         return False, (f"Go helper not found: {binary} — build it with tools/imagephash/build.sh "

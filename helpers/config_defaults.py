@@ -69,7 +69,7 @@ DEFAULTS = {
     "image_batch_size": 20,              # galleries (or loose-image folders) per image batch
     "image_workers": None,               # image worker processes; None = CPU cores - 1, limited by memory
     "image_fast_decode": False,          # JPEG phash from a 1/8-size decode: much faster, ~10% differ by 2-4 bits
-    "image_phash_backend": "python",     # "python", or "go": the Go helper (tools/imagephash), Stash's own code
+    "image_phash_backend": "auto",       # "auto" (Go helper if it runs here), "go" or "python"
     "image_phash_go_binary": r".\bin\imagephash-windows.exe" if _WINDOWS else "./bin/imagephash-linux",
     "image_thumbnail_min_free_gb": 20,   # stop thumbnails for the run below this much free space (0 = no check)
 }

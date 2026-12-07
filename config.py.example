@@ -248,13 +248,16 @@ image_batch_size = 20
 # Images over 40 MP count as 2+ workers while they run. CLI: --image-workers
 image_workers    = None
 # How image phashes are computed:
+#   "auto"   — "go" when the helper in bin/ runs on this machine (Linux and Windows on
+#              x86-64; it ships with the script), else "python". Also "python" while
+#              image_fast_decode is on.
+#   "go"     — the Go helper (tools/imagephash): Stash's own code, built with the Go
+#              version of the Stash release, so hashes match exactly, and about 3x faster
+#              than "python". Images Go cannot decode are hashed the "python" way.
+#              Other platforms or Stash releases: sh tools/imagephash/build.sh (Go 1.21+).
 #   "python" — numpy/Pillow, copying Stash's steps: about 1 in 300 images is 2 bits off,
 #              because Go's own JPEG decoder rounds a little differently
-#   "go"     — the Go helper (tools/imagephash): Stash's own code, built with the Go
-#              version of the Stash release, so hashes match exactly. Build it first:
-#              sh tools/imagephash/build.sh (needs Go 1.21+). Also about 3x faster than
-#              "python". Images Go cannot decode fall back to "python".
-image_phash_backend   = "python"
+image_phash_backend   = "auto"
 image_phash_go_binary = r".\bin\imagephash-windows.exe" if windows else "./bin/imagephash-linux"
 # JPEG phash from a 1/8-size decode: ~25x faster on large images, but about 1 in 10
 # hashes then differ from Stash's by 2-4 bits (fine for duplicate search, not exact).
