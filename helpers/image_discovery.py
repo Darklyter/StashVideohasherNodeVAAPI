@@ -3,10 +3,17 @@
 # Finds images that need a phash and/or a thumbnail.
 #
 # Stash cannot filter images by "has no phash": its image phash filter uses an
-# inner join, so IS_NULL never matches. The library is therefore read page by
-# page in id order (keyset paging: fast at any depth) and checked here. Each
-# node starts at a random id and wraps around, so nodes started together work
-# on different parts of the library. One pass per run.
+# inner join, so IS_NULL never matches. Two ways to find work, both in id order
+# (keyset paging: fast at any depth) from a random start id, wrapping around, so
+# nodes started together work on different parts of the library. One pass per run.
+#
+#   sql:  Stash's querySQL lists the ids of images with no phash (an index-only
+#         query: ~0.1 s per 1,000, however much finished library lies between).
+#         Only those images are fetched. Used when phashes are wanted and
+#         image_discovery is "auto"; an image that has a phash but no thumbnail
+#         is not found this way (image_discovery = "scan" finds those).
+#   scan: every image is read, 1,000 per page, and checked here. Finished parts
+#         of the library are read too, which takes hours once much of it is done.
 #
 # Work units: a gallery (all its images, fetched again after the gallery is
 # claimed, so the state is current), or a group of images that are in no
@@ -27,6 +34,16 @@ from helpers.paths import is_excluded, matches_path_filter, path_filter_regex, p
 from helpers.stash_utils import and_criteria, stash, media_error_tag
 
 PAGE_SIZE = 1000
+SQL_PAGE_SIZE = 5000 # image ids per querySQL call: ~35 galleries to shuffle, ~1 s
+FETCH_SIZE = 200     # images fetched per findImages call in sql discovery
+
+# Image ids with no phash fingerprint on any of their files, with the image's
+# first gallery (NULL when in none). Both joins use covering indexes.
+_MISSING_PHASH_SQL = (
+    "SELECT imf.image_id, (SELECT MIN(gi.gallery_id) FROM galleries_images gi WHERE gi.image_id = imf.image_id) "
+    "FROM images_files imf LEFT JOIN files_fingerprints ff ON ff.file_id = imf.file_id AND ff.type = 'phash' "
+    "WHERE ff.file_id IS NULL AND imf.image_id > ?{upper} ORDER BY imf.image_id LIMIT ?"
+)
 
 IMAGE_FRAGMENT = (
     "id tags { id } galleries { id } "
@@ -66,9 +83,76 @@ def in_image_paths(stash_path):
     return not config.image_paths or any(stash_path.startswith(p) for p in config.image_paths)
 
 
-def _find_images(f, find_filter):
-    found = stash.call_GQL(_FIND_IMAGES, {"f": f, "ff": find_filter})
+def _find_images(f, find_filter, ids=None):
+    query, variables = _FIND_IMAGES, {"f": f, "ff": find_filter}
+    if ids is not None:
+        query = query.replace("$ff: FindFilterType)", "$ff: FindFilterType, $ids: [ID!])").replace(
+            "filter: $ff)", "filter: $ff, ids: $ids)")
+        variables["ids"] = [str(i) for i in ids]
+    found = stash.call_GQL(query, variables)
     return ((found or {}).get("findImages") or {}).get("images") or []
+
+
+def _query_sql(sql, args):
+    found = stash.call_GQL("mutation($s: String!, $a: [Any]) { querySQL(sql: $s, args: $a) { rows } }",
+                           {"s": sql, "a": args})
+    return ((found or {}).get("querySQL") or {}).get("rows") or []
+
+
+def sql_discovery_works():
+    """True when Stash answers the missing-phash query (querySQL can be unavailable or refused)."""
+    try:
+        _query_sql(_MISSING_PHASH_SQL.format(upper=""), [0, 1])
+        return True
+    except ShutdownRequested:
+        raise
+    except Exception as e:
+        print(f"⚠️ Stash SQL query not available ({e}); finding images by reading the whole library instead.")
+        return False
+
+
+def iter_missing_phash_pages(start_id, seen, page_size=SQL_PAGE_SIZE, fetch_size=None):
+    """
+    Pages of images with no phash, in id order from start_id, then from the start
+    up to start_id. Images of galleries in `seen` (already yielded) are not fetched.
+    Within each page of ids the galleries come in random order: nodes walking the
+    same stretch then rarely reach a gallery at the same moment, which is when
+    both can see it unclaimed (claiming is a check and a write, not atomic).
+    """
+    fetch_size = fetch_size or FETCH_SIZE
+    for low, high in ((start_id, None), (1, start_id - 1)):
+        cursor = low - 1
+        while high is None or cursor < high:
+            _check_shutdown()
+            if high is None:
+                rows = _query_sql(_MISSING_PHASH_SQL.format(upper=""), [cursor, page_size])
+            else:
+                rows = _query_sql(_MISSING_PHASH_SQL.format(upper=" AND imf.image_id <= ?"),
+                                  [cursor, high, page_size])
+            if not rows:
+                break
+            groups = {}      # gallery id (None: in no gallery) -> image ids, in id order
+            for image_id, gallery_id in rows:
+                key = None if gallery_id is None else str(gallery_id)
+                if key in seen:
+                    continue
+                ids = groups.setdefault(key, [])
+                if not ids or ids[-1] != image_id:      # an image with several files comes once per file
+                    ids.append(image_id)
+            keys = list(groups)
+            random.shuffle(keys)
+            wanted = [image_id for key in keys for image_id in groups[key]]
+            for i in range(0, len(wanted), fetch_size):
+                chunk = wanted[i:i + fetch_size]
+                _check_shutdown()
+                page = _find_images(image_filter(), {"per_page": -1, "sort": "id", "direction": "ASC"}, ids=chunk)
+                position = {str(image_id): n for n, image_id in enumerate(chunk)}
+                page.sort(key=lambda image: position.get(str(image.get("id")), len(chunk)))
+                if page:
+                    yield page
+            cursor = int(rows[-1][0])
+            if len(rows) < page_size:
+                break
 
 
 def max_image_id():
@@ -148,20 +232,25 @@ def gallery_jobs(gallery_id, want_phash, thumb_root):
     return jobs
 
 
-def iter_work_units(want_phash, thumb_root, start_id=None, page_size=PAGE_SIZE):
+def iter_work_units(want_phash, thumb_root, start_id=None, page_size=None):
     """
     Yield work units, one pass over the library:
       ("gallery", gallery_id, None)  — claim it, then fetch its jobs with gallery_jobs()
       ("loose", folder_or_zip, jobs) — images in no gallery, jobs ready to run
     """
     if path_filters():
-        yield from _filtered_units(want_phash, thumb_root, page_size)
+        yield from _filtered_units(want_phash, thumb_root, page_size or PAGE_SIZE)
         return
     top = max_image_id()
     if not top:
         return
     start = start_id or random.randint(1, top)
-    yield from _units_from_pages(iter_image_pages(start, page_size), want_phash, thumb_root)
+    if want_phash and getattr(config, "image_discovery", "auto") != "scan" and sql_discovery_works():
+        seen = set()
+        yield from _units_from_pages(iter_missing_phash_pages(start, seen, page_size or SQL_PAGE_SIZE),
+                                     want_phash, thumb_root, seen=seen)
+        return
+    yield from _units_from_pages(iter_image_pages(start, page_size or PAGE_SIZE), want_phash, thumb_root)
 
 
 def matching_gallery_ids():
@@ -190,8 +279,8 @@ def _filtered_units(want_phash, thumb_root, page_size):
     yield from _units_from_pages(iter_image_pages(1, page_size, base=loose_filter), want_phash, thumb_root)
 
 
-def _units_from_pages(pages, want_phash, thumb_root):
-    seen = set()
+def _units_from_pages(pages, want_phash, thumb_root, seen=None):
+    seen = set() if seen is None else seen
     for page in pages:
         loose = {}
         for image in page:

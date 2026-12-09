@@ -426,6 +426,7 @@ Files go to `{marker_path}/markers/{oshash}/{seconds}.{mp4,webp,jpg}`, where `{s
 | `image_order` | `"alternate"` | Normal runs: `"alternate"` = an image batch after every scene batch, `"after"` = images once no scenes are left |
 | `image_paths` | `[]` | Only images under these Stash path prefixes (`[]` = all); `excluded_paths` apply too |
 | `image_batch_size` | `20` | Galleries per image batch |
+| `image_discovery` | `"auto"` | `"auto"` = when phashes are on, Stash's SQL query lists the images with no phash (seconds at any progress), else a scan; `"scan"` = read every image (slow once most are done, but also finds images missing only a thumbnail) |
 | `image_workers` | `None` | Worker processes; `None` = CPU cores − 1, at most one per 1.5 GB of available memory |
 | `image_phash_backend` | `"auto"` | `"auto"` = the Go helper where it runs (hashes identical to Stash's, about 3× faster), else Python; `"go"` or `"python"` to force one |
 | `image_phash_go_binary` | `./bin/imagephash-linux` | The Go helper (`.\bin\imagephash-windows.exe` on Windows) |

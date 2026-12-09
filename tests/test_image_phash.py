@@ -247,7 +247,8 @@ class TestDiscovery(unittest.TestCase):
         self.root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.root)
         for p in (patch.object(config, "hashing_error_tag", 102), patch.object(config, "media_error_tag", 103),
-                  patch.object(config, "image_paths", []), patch.object(config, "excluded_paths", [])):
+                  patch.object(config, "image_paths", []), patch.object(config, "excluded_paths", []),
+                  patch.object(config, "image_discovery", "scan", create=True)):
             p.start()
             self.addCleanup(p.stop)
 
@@ -327,8 +328,6 @@ class TestDiscovery(unittest.TestCase):
         for f in filters:       # every image query carries the path regex
             self.assertEqual(f["path"], {"value": "(?i)(Dane\\ Jones)", "modifier": "MATCHES_REGEX"})
 
-
-class TestPathFilter(unittest.TestCase):
     def test_shutdown_stops_a_scan_over_finished_pages(self):
         # Every image already done: without a check the scan would read all pages
         calls = []
@@ -346,6 +345,93 @@ class TestPathFilter(unittest.TestCase):
                 list(image_discovery.iter_work_units(True, None, start_id=1, page_size=10))
         self.assertEqual(len(calls), 2)
 
+    def _sql_run(self, rows_by_call, images, start_id=50, page_size=3, fetch_size=2, want_phash=True,
+                 shuffle=lambda keys: None):
+        """Run iter_work_units on the sql path with fake querySQL rows and images; returns units and calls."""
+        sql_calls, fetches = [], []
+
+        def query(sql, args):
+            sql_calls.append(args)
+            if args == [0, 1]:
+                return [[1, None]]                       # the availability probe
+            return rows_by_call.pop(0) if rows_by_call else []
+
+        def find(f, find_filter, ids=None):
+            fetches.append(list(ids))
+            return [images[i] for i in sorted(int(i) for i in ids) if i in images]   # Stash: id order
+
+        with patch.object(config, "image_discovery", "auto"), \
+             patch.object(image_discovery, "_query_sql", side_effect=query), \
+             patch.object(image_discovery, "_find_images", side_effect=find), \
+             patch.object(image_discovery, "FETCH_SIZE", fetch_size), \
+             patch.object(image_discovery.random, "shuffle", side_effect=shuffle), \
+             patch.object(image_discovery, "max_image_id", return_value=60):
+            units = list(image_discovery.iter_work_units(want_phash, None, start_id=start_id, page_size=page_size))
+        return units, sql_calls[1:], fetches
+
+    def test_sql_discovery_fetches_only_missing_images_and_skips_seen_galleries(self):
+        images = {50: _image(50, "/g/a.zip/1.jpg", galleries=[7]), 51: _image(51, "/g/a.zip/2.jpg", galleries=[7]),
+                  52: _image(52, "/loose/x.jpg"), 55: _image(55, "/g/a.zip/3.jpg", galleries=[7]),
+                  56: _image(56, "/g/c.zip/1.jpg", galleries=[9]), 4: _image(4, "/g/b.zip/2.jpg", galleries=[8])}
+        rows = [[[50, 7], [51, 7], [52, None]],          # full page (page_size 3): ask again from 52
+                [[55, 7], [56, 9]],                      # short page: end of the upper range
+                [[4, 8]]]                                # wrapped: ids 1..49
+        units, sql_calls, fetches = self._sql_run(rows, images)
+        self.assertEqual([(u[0], u[1]) for u in units],
+                         [("gallery", "7"), ("loose", "/loose"), ("gallery", "9"), ("gallery", "8")])
+        self.assertEqual(sql_calls, [[49, 3], [52, 3], [0, 49, 3]])
+        # Image 55 is not fetched: its gallery was already yielded. Fetches come in chunks of fetch_size
+        self.assertEqual(fetches, [[50, 51], [52], [56], [4]])
+
+    def test_sql_discovery_shuffles_galleries_within_a_page(self):
+        images = {i: _image(i, f"/g/{g}.zip/{i}.jpg", galleries=[g]) for i, g in ((10, 7), (11, 7), (12, 8), (13, 9))}
+        rows = [[[10, 7], [10, 7], [11, 7], [12, 8], [13, 9]]]   # image 10 has two files
+        # Stash returns each chunk in id order; the units must follow the shuffled order
+        units, _, fetches = self._sql_run(rows, images, page_size=10, fetch_size=10, shuffle=lambda keys: keys.reverse())
+        self.assertEqual(fetches, [[13, 12, 10, 11]])
+        self.assertEqual([u[1] for u in units], ["9", "8", "7"])
+
+    def test_sql_discovery_falls_back_to_a_scan(self):
+        scanned = []
+
+        def find(f, find_filter, ids=None):
+            scanned.append(f["id"]["modifier"])
+            return []
+
+        with patch.object(config, "image_discovery", "auto"), \
+             patch.object(image_discovery, "_query_sql", side_effect=RuntimeError("querySQL refused")), \
+             patch.object(image_discovery, "_find_images", side_effect=find), \
+             patch.object(image_discovery, "max_image_id", return_value=60), patch("builtins.print") as out:
+            self.assertEqual(list(image_discovery.iter_work_units(True, None, start_id=50)), [])
+        self.assertEqual(scanned, ["GREATER_THAN", "BETWEEN"])
+        self.assertIn("querySQL refused", out.call_args[0][0])
+
+    def test_scan_when_asked_or_when_only_thumbnails_are_wanted(self):
+        for setting, want_phash in (("scan", True), ("auto", False)):
+            with patch.object(config, "image_discovery", setting), \
+                 patch.object(image_discovery, "_query_sql", side_effect=AssertionError("no sql")), \
+                 patch.object(image_discovery, "_find_images", return_value=[]) as find, \
+                 patch.object(image_discovery, "max_image_id", return_value=60):
+                list(image_discovery.iter_work_units(want_phash, self.root, start_id=50))
+            self.assertEqual(find.call_count, 2)
+
+    def test_sql_discovery_stops_on_shutdown(self):
+        self.addCleanup(ffmpeg_utils.shutdown_event.clear)
+
+        def rows(*_):
+            ffmpeg_utils.shutdown_event.set()
+            return [[50, 7]]
+
+        with patch.object(config, "image_discovery", "auto"), \
+             patch.object(image_discovery, "sql_discovery_works", return_value=True), \
+             patch.object(image_discovery, "_query_sql", side_effect=rows), \
+             patch.object(image_discovery, "_find_images", side_effect=AssertionError("fetched after shutdown")), \
+             patch.object(image_discovery, "max_image_id", return_value=60):
+            with self.assertRaises(ffmpeg_utils.ShutdownRequested):
+                list(image_discovery.iter_work_units(True, None, start_id=50))
+
+
+class TestPathFilter(unittest.TestCase):
     def test_texts_regex_and_client_check(self):
         from helpers import paths
         with patch.object(config, "path_filter", None, create=True):
@@ -456,6 +542,7 @@ class TestImageWork(unittest.TestCase):
                   patch.object(config, "image_thumbnail_path", os.path.join(self.dir, "thumbs")),
                   patch.object(config, "image_batch_size", 5), patch.object(config, "image_workers", 2),
                   patch.object(config, "dry_run", False), patch.object(config, "hashing_error_tag", 102),
+                  patch.object(config, "image_discovery", "scan", create=True),
                   patch.object(config, "media_error_tag", 103), patch.object(config, "image_paths", []),
                   patch.object(config, "excluded_paths", []),
                   patch.object(config, "translations", [{"orig": "/stash/", "local": self.dir + "/"}]),

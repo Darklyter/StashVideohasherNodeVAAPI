@@ -244,6 +244,14 @@ marker_thumbnail_fps      = 12     # WebP frame rate
 image_order      = "alternate"
 # Galleries per image batch. CLI: --image-batch-size
 image_batch_size = 20
+# How work is found:
+#   "auto" — when phashes are on, Stash's SQL query lists the images with no phash
+#            (seconds, however much of the library is done); else, or if Stash
+#            refuses the query, "scan"
+#   "scan" — read every image page by page. Slow once much of the library is done
+#            (hours between finds), but also finds images that have a phash and
+#            lack only a thumbnail
+image_discovery  = "auto"
 # Worker processes; None = CPU cores - 1, at most one per 1.5 GB of available memory.
 # Images over 40 MP count as 2+ workers while they run. CLI: --image-workers
 image_workers    = None

@@ -66,6 +66,7 @@ DEFAULTS = {
     "generate_image_thumbnails": False,  # 640 px image thumbnails (Stash: Generate → Image thumbnails)
     "image_order": "alternate",          # normal runs: "alternate" or "after" (images once no scenes are left)
     "image_paths": [],                   # only images under these Stash path prefixes ([] = all)
+    "image_discovery": "auto",           # "auto" (Stash SQL lists images with no phash; else a full scan) or "scan"
     "image_batch_size": 20,              # galleries (or loose-image folders) per image batch
     "image_workers": None,               # image worker processes; None = CPU cores - 1, limited by memory
     "image_fast_decode": False,          # JPEG phash from a 1/8-size decode: much faster, ~10% differ by 2-4 bits
