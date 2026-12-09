@@ -21,6 +21,7 @@ import random
 import re
 
 import config
+from helpers.ffmpeg_utils import ShutdownRequested, shutdown_event
 from helpers.image_hash import thumbnail_path, wants_thumbnail
 from helpers.paths import is_excluded, matches_path_filter, path_filter_regex, path_filters
 from helpers.stash_utils import and_criteria, stash, media_error_tag
@@ -35,6 +36,13 @@ IMAGE_FRAGMENT = (
 
 _FIND_IMAGES = ("query($f: ImageFilterType, $ff: FindFilterType) { findImages(image_filter: $f, filter: $ff) "
                 "{ images { " + IMAGE_FRAGMENT + " } } }")
+
+
+def _check_shutdown():
+    """Stop a scan promptly on Ctrl+C / SIGTERM: a pass over finished parts of the
+    library can run for many minutes without reaching the batch loop's checks."""
+    if shutdown_event.is_set():
+        raise ShutdownRequested()
 
 
 def image_filter():
@@ -83,6 +91,7 @@ def iter_image_pages(start_id, page_size=PAGE_SIZE, base=None):
                 break
             else:
                 ids = {"value": cursor + 1, "value2": high, "modifier": "BETWEEN"}
+            _check_shutdown()
             page = _find_images(dict(base, id=ids), {"per_page": page_size, "sort": "id", "direction": "ASC"})
             if not page:
                 break
@@ -171,6 +180,7 @@ def _filtered_units(want_phash, thumb_root, page_size):
     random.shuffle(galleries)       # nodes started together take different galleries first
     print(f"🔎 Path filter '{note}': {len(galleries)} matching galleries")
     for gallery_id in galleries:
+        _check_shutdown()
         # Read-only look first: claiming a gallery that needs nothing would still write to it
         if gallery_jobs(gallery_id, want_phash, thumb_root):
             yield ("gallery", gallery_id, None)

@@ -329,6 +329,23 @@ class TestDiscovery(unittest.TestCase):
 
 
 class TestPathFilter(unittest.TestCase):
+    def test_shutdown_stops_a_scan_over_finished_pages(self):
+        # Every image already done: without a check the scan would read all pages
+        calls = []
+
+        def find(f, ff):
+            calls.append(f["id"])
+            if len(calls) == 2:
+                ffmpeg_utils.shutdown_event.set()
+            return [_image(i, f"/g/{i}.jpg", phash="ff") for i in range(len(calls) * 10, len(calls) * 10 + 10)]
+
+        self.addCleanup(ffmpeg_utils.shutdown_event.clear)
+        with patch.object(image_discovery, "_find_images", side_effect=find), \
+             patch.object(image_discovery, "max_image_id", return_value=10**6):
+            with self.assertRaises(ffmpeg_utils.ShutdownRequested):
+                list(image_discovery.iter_work_units(True, None, start_id=1, page_size=10))
+        self.assertEqual(len(calls), 2)
+
     def test_texts_regex_and_client_check(self):
         from helpers import paths
         with patch.object(config, "path_filter", None, create=True):
