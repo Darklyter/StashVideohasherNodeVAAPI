@@ -34,6 +34,8 @@ from helpers.paths import is_excluded, matches_path_filter, path_filter_regex, p
 from helpers.stash_utils import and_criteria, stash, media_error_tag
 
 PAGE_SIZE = 1000
+mode = None         # how the current pass finds work: "sql", "scan" or "filter" (set when it starts)
+
 SQL_PAGE_SIZE = 5000 # image ids per querySQL call: ~35 galleries to shuffle, ~1 s
 FETCH_SIZE = 200     # images fetched per findImages call in sql discovery
 
@@ -238,7 +240,9 @@ def iter_work_units(want_phash, thumb_root, start_id=None, page_size=None):
       ("gallery", gallery_id, None)  — claim it, then fetch its jobs with gallery_jobs()
       ("loose", folder_or_zip, jobs) — images in no gallery, jobs ready to run
     """
+    global mode
     if path_filters():
+        mode = "filter"
         yield from _filtered_units(want_phash, thumb_root, page_size or PAGE_SIZE)
         return
     top = max_image_id()
@@ -246,10 +250,12 @@ def iter_work_units(want_phash, thumb_root, start_id=None, page_size=None):
         return
     start = start_id or random.randint(1, top)
     if want_phash and getattr(config, "image_discovery", "auto") != "scan" and sql_discovery_works():
+        mode = "sql"
         seen = set()
         yield from _units_from_pages(iter_missing_phash_pages(start, seen, page_size or SQL_PAGE_SIZE),
                                      want_phash, thumb_root, seen=seen)
         return
+    mode = "scan"
     yield from _units_from_pages(iter_image_pages(start, page_size or PAGE_SIZE), want_phash, thumb_root)
 
 

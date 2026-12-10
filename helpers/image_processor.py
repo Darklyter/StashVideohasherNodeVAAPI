@@ -39,6 +39,17 @@ BIG_IMAGE_PIXELS = 40_000_000
 MEMORY_PER_WORKER_MB = 1536
 
 
+# Nodes that meet in the same stretch of the library keep meeting: each skips the
+# galleries the others hold and takes the next free one. When at least half of a
+# batch's galleries (and at least CROWDED_MIN) are held by other nodes or were finished
+# by them since the search listed them, the node starts
+# again at a new random place (sql discovery only: a jump is one query there, while a
+# scan would start reading the library over). At most MAX_JUMPS times per run, so near
+# the end, when only claimed galleries are left, the pass still finishes.
+CROWDED_MIN = 5
+MAX_JUMPS = 100
+
+
 def _now():
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -168,6 +179,8 @@ class ImageWork:
         self._executor = None
         self._executor_factory = executor_factory
         self._stale_checked = False
+        self._jumps = 0              # restarts at a new place after crowded batches (MAX_JUMPS)
+        self._claims = (0, 0)        # last batch: (galleries held by other nodes, galleries found)
         self._space_checked_at = None
         self._pending = None         # (unit, job) not yet sent to a worker, while a batch runs
         self.capacity = worker_count()
@@ -209,10 +222,11 @@ class ImageWork:
                 raise
             except Exception as e:
                 print(f"⚠️ Could not check for stale gallery claims: {e}")
-        if self.units is None:
+        if self.units is None and not self._jumps:
             print("🖼️ Looking for images needing "
                   + " and ".join(n for n, on in (("a phash", self.want_phash), ("a thumbnail", self.thumb_root)) if on)
                   + "...")
+        if self.units is None:
             self.units = image_discovery.iter_work_units(self.want_phash, self.thumb_root)
         try:
             found = list(islice(self.units, config.image_batch_size))
@@ -224,17 +238,32 @@ class ImageWork:
             print("✅ No image work left.")
             return False
         self._process(found)
+        self._jump_if_crowded()
         return True
+
+    def _jump_if_crowded(self):
+        taken, galleries = self._claims
+        if (image_discovery.mode != "sql" or taken < CROWDED_MIN or taken * 2 < galleries
+                or self._jumps >= MAX_JUMPS or self.units is None or shutdown_event.is_set()):
+            return
+        self._jumps += 1
+        self.units = None
+        print(f"[{_now()}] 🔀 {taken} of {galleries} galleries were being done or just done by other nodes: "
+              f"moving to a new place in the library ({self._jumps}/{MAX_JUMPS} this run)")
 
     def _prepare(self, found):
         """Claim galleries and collect their jobs. Returns the units that have work."""
         units = []
+        taken = 0
+        self._claims = (0, sum(1 for kind, _, _ in found if kind == "gallery"))
         for kind, key, jobs in found:
             if shutdown_event.is_set():
                 break
             if kind == "gallery":
                 try:
                     if not claim_gallery(key):
+                        taken += 1
+                        self._claims = (taken, self._claims[1])
                         print(f"[{_now()}] ⏭️ Gallery {key} is already being processed by another node. Skipping.")
                         continue
                 except ffmpeg_utils.ShutdownRequested:
@@ -250,6 +279,8 @@ class ImageWork:
                     continue
                 if not jobs:
                     release_gallery(key)     # another node finished it meanwhile
+                    taken += 1
+                    self._claims = (taken, self._claims[1])
                     continue
             units.append(_Unit(kind, key, jobs))
         return units

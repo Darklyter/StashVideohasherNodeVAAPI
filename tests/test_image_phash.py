@@ -704,6 +704,71 @@ class TestImageWork(unittest.TestCase):
 
 
 @unittest.skipUnless(os.name == "posix", "parent watch is POSIX only")
+class TestCrowdedJump(unittest.TestCase):
+    """A node whose batch is mostly galleries other nodes hold or just finished moves to a new place."""
+
+    def setUp(self):
+        for p in (patch.object(config, "generate_image_phash", True),
+                  patch.object(config, "generate_image_thumbnails", False),   # no disk checks
+                  patch.object(config, "image_workers", 1), patch.object(config, "dry_run", False)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _batch(self, held, finished=0, found=10, mode="sql", jumps=0):
+        """Galleries 1..held are claimed by other nodes, the next `finished` have no work left."""
+        work = image_processor.ImageWork(executor_factory=lambda n: ThreadPoolExecutor(n))
+        work._jumps = jumps
+        work.units = iter([])                        # a pass in progress
+        out = io.StringIO()
+        with patch.object(image_discovery, "mode", mode), \
+             patch.object(image_discovery, "gallery_jobs",
+                          side_effect=lambda g, *a: [] if int(g) <= held + finished else [{"image_id": g}]), \
+             patch.object(image_processor, "claim_gallery", side_effect=lambda g: int(g) > held), \
+             patch.object(image_processor, "release_gallery"), \
+             patch("builtins.print", side_effect=lambda *a, **k: out.write(" ".join(map(str, a)) + "\n")):
+            units = work._prepare([("gallery", str(g), None) for g in range(1, found + 1)])
+            work._jump_if_crowded()
+        work.close()
+        self.assertEqual(len(units), found - held - finished)
+        return work, out.getvalue()
+
+    def test_mostly_taken_batch_moves_to_a_new_place(self):
+        work, out = self._batch(held=6)
+        self.assertIsNone(work.units)            # the next batch starts a new pass at a random id
+        self.assertEqual(work._jumps, 1)
+        self.assertIn("6 of 10 galleries were being done or just done by other nodes", out)
+
+    def test_galleries_finished_meanwhile_count_as_crowded(self):
+        work, out = self._batch(held=2, finished=3)
+        self.assertEqual(work._jumps, 1)
+        self.assertIn("5 of 10 galleries", out)
+
+    def test_no_jump_below_half_or_below_the_minimum_or_in_a_scan(self):
+        for held, finished, found, mode, jumps in ((2, 2, 10, "sql", 0), (4, 0, 5, "sql", 0), (8, 0, 10, "scan", 0),
+                                                   (8, 0, 10, "filter", 0),
+                                                   (8, 0, 10, "sql", image_processor.MAX_JUMPS)):
+            work, out = self._batch(held=held, finished=finished, found=found, mode=mode, jumps=jumps)
+            self.assertIsNotNone(work.units, (held, finished, found, mode, jumps))
+            self.assertNotIn("🔀", out)
+
+    def test_run_batch_jumps_and_does_not_announce_the_new_search(self):
+        work = image_processor.ImageWork(executor_factory=lambda n: ThreadPoolExecutor(n))
+        out = io.StringIO()
+        passes = [iter([("gallery", str(g), None) for g in range(1, 11)]), iter([])]
+        with patch.object(image_discovery, "iter_work_units", side_effect=lambda *a: passes.pop(0)), \
+             patch.object(image_discovery, "mode", "sql"), \
+             patch.object(image_processor, "release_stale_gallery_claims"), \
+             patch.object(image_processor, "claim_gallery", return_value=False), \
+             patch.object(config, "image_batch_size", 10), \
+             patch("builtins.print", side_effect=lambda *a, **k: out.write(" ".join(map(str, a)) + "\n")):
+            self.assertTrue(work.run_batch())        # all ten held by others: jump
+            self.assertFalse(work.run_batch())       # the new pass: nothing left
+        work.close()
+        self.assertEqual(passes, [])
+        self.assertEqual(out.getvalue().count("Looking for images"), 1)
+        self.assertIn("🔀 10 of 10", out.getvalue())
+
+
 class TestOrphanedWorkers(unittest.TestCase):
     def test_workers_exit_when_the_main_process_dies(self):
         import subprocess

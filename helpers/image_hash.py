@@ -255,6 +255,10 @@ class GoHasher:
     def __init__(self, binary):
         self.binary = binary
         self.proc = None
+        # One request at a time: worker processes send one image at a time anyway, but
+        # threads sharing the process's helper (thread pools, the tests) would interleave
+        # requests and answers and wait forever
+        self._lock = threading.Lock()
 
     def _start(self):
         # One core per worker, like the Python hasher: the pool size already
@@ -282,6 +286,10 @@ class GoHasher:
 
     def phash(self, data):
         """(kind, value): ("OK", 16-char hex), ("FORMAT", message) or ("ERR", message)."""
+        with self._lock:
+            return self._phash(data)
+
+    def _phash(self, data):
         for attempt in (1, 2):
             if self.proc is None or self.proc.poll() is not None:
                 self.close()
