@@ -255,6 +255,33 @@ image_discovery  = "auto"
 # Worker processes; None = CPU cores - 1, at most one per 1.5 GB of available memory.
 # Images over 40 MP count as 2+ workers while they run. CLI: --image-workers
 image_workers    = None
+# Thumbnail stage. Stash keeps thumbnails in 65,536 folders by md5, so each new one
+# lands in a random folder; on a large NAS share each of those folders has to be
+# read from disk first (a few creates per second, and worse while zips are read).
+# With the stage, workers write thumbnails to a local folder and a background
+# thread moves them to the share in folder order. With phashes on, an image's phash
+# is stored (and its gallery released) only once its thumbnail is on the share, so a
+# lost stage loses no work: the images are found again. CLI: --[no-]image-thumbnail-stage
+image_thumbnail_stage = False
+# The local stage folder (not on the share); None = thumbnail-stage/ in the project
+image_thumbnail_stage_path = None
+# Move when this much is staged (GB)... CLI: --image-thumbnail-stage-gb
+image_thumbnail_stage_gb = 20
+# ...or, with phashes on, when the oldest staged gallery is this old (minutes).
+# Thumbnail-only runs move only when the stage is full and at the end of the run.
+image_thumbnail_stage_minutes = 60
+# Folders moved at the same time
+image_thumbnail_move_threads = 8
+# Thumbnail to-do list. --find-missing-thumbnails reads every image's md5 from Stash
+# (in id order: ~25 min for 55M images) and lists each thumbnail folder once, writing
+# the images that lack a thumbnail to thumbnail-todo/ beside image_thumbnail_path.
+# A thumbnail-only run (--no-generate-image-phash) then works from that list, gallery
+# by gallery, instead of checking the share image by image. Nodes record finished
+# galleries in done-<host>.txt there. Run the sweep again to start a new list.
+image_thumbnail_todo = True
+image_thumbnail_todo_path = None
+# Folders listed at the same time by --find-missing-thumbnails
+image_thumbnail_sweep_threads = 16
 # How image phashes are computed:
 #   "auto"   — "go" when the helper in bin/ runs on this machine (Linux and Windows on
 #              x86-64; it ships with the script), else "python". Also "python" while

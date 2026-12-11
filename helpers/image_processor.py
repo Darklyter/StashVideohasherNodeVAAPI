@@ -26,12 +26,12 @@ from itertools import islice
 import multiprocessing
 
 import config
-from helpers import ffmpeg_utils, image_discovery, image_hash
+from helpers import ffmpeg_utils, image_discovery, image_hash, thumb_stage, thumb_todo
 from helpers.ffmpeg_utils import shutdown_event
 from helpers.paths import translate_path
 from helpers.statistics import image_stats
 from helpers.stash_utils import (
-    claim_gallery, release_gallery, set_phashes, tag_images_error, media_error_tag,
+    claim_gallery, release_gallery, release_galleries, set_phashes, tag_images_error, media_error_tag,
     release_stale_gallery_claims,
 )
 
@@ -52,6 +52,12 @@ MAX_JUMPS = 100
 
 def _now():
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def stage_path():
+    """image_thumbnail_stage_path, or thumbnail-stage/ in the project folder."""
+    return config.image_thumbnail_stage_path or os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "thumbnail-stage")
 
 
 def images_enabled():
@@ -183,6 +189,8 @@ class ImageWork:
         self._claims = (0, 0)        # last batch: (galleries held by other nodes, galleries found)
         self._space_checked_at = None
         self._pending = None         # (unit, job) not yet sent to a worker, while a batch runs
+        self._stage = None           # thumb_stage.ThumbStage for the run (image_thumbnail_stage)
+        self._todo = None            # thumb_todo.Todo for a thumbnail-only run with a to-do list
         self.capacity = worker_count()
 
     # ── pool ──────────────────────────────────
@@ -198,10 +206,79 @@ class ImageWork:
                     initializer=image_hash.worker_init, initargs=(os.getpid(),))
         return self._executor
 
-    def close(self):
+    def _stop_pool(self):
         if self._executor is not None:
             self._executor.shutdown(wait=not shutdown_event.is_set(), cancel_futures=True)
             self._executor = None
+
+    def close(self):
+        """End of the run: stop the workers, then move the thumbnail stage (if any)."""
+        self._stop_pool()
+        if self._todo is not None:
+            self._todo = None
+            image_discovery.thumbnail_todo = None
+        if self._stage is not None:
+            stage, self._stage = self._stage, None
+            image_discovery.skip_thumbnail_check = False
+            if shutdown_event.is_set():
+                print(f"[{_now()}] 📤 Moving the staged thumbnails to the share before exiting "
+                      f"(press Ctrl+C again to leave them for the next start)...")
+            try:
+                stage.finish()
+            finally:
+                stage.close()
+
+    # ── thumbnail to-do list ──────────────────
+    def _open_todo(self):
+        """A thumbnail-only run takes its work from the to-do list when there is a complete one."""
+        if self.want_phash or not self.thumb_root or not config.image_thumbnail_todo:
+            return
+        folder = thumb_todo.todo_dir(self.thumb_root)
+        if not thumb_todo.Todo.available(folder):
+            print(f"ℹ️ No thumbnail to-do list in {folder}: looking for missing thumbnails by scanning the "
+                  f"library (slow on a large NAS). --find-missing-thumbnails makes the list.")
+            return
+        start = time.monotonic()
+        self._todo = thumb_todo.Todo(folder)
+        image_discovery.thumbnail_todo = self._todo
+        print(f"📋 Thumbnail to-do list: {len(self._todo)} image(s), {self._todo.remaining()} not done yet "
+              f"(loaded in {time.monotonic() - start:.0f}s from {folder})")
+
+    # ── thumbnail stage ───────────────────────
+    def _open_stage(self):
+        """At the first batch: the thumbnail stage, and anything an earlier run left in it moved now."""
+        if not (config.image_thumbnail_stage and self.thumb_root) or config.dry_run:
+            return
+        try:
+            self._stage = thumb_stage.ThumbStage(
+                stage_path(), self.thumb_root, config.image_thumbnail_stage_gb,
+                # With phashes, a gallery waits for its move: move at least every N minutes.
+                # Thumbnails only: move when the stage is full (and at the end of the run).
+                config.image_thumbnail_stage_minutes if self.want_phash else 0,
+                config.image_thumbnail_move_threads,
+                store=set_phashes, release=release_galleries)
+        except (OSError, RuntimeError) as e:
+            print(f"⚠️ Thumbnail stage off for this run: {e}. Thumbnails are written straight to the share.")
+            return
+        image_discovery.skip_thumbnail_check = True
+        print(f"📥 Thumbnails are staged in {self._stage.root} and moved to the share in folder order ("
+              + (f"every {config.image_thumbnail_stage_minutes:g} min or " if self.want_phash else "")
+              + f"{config.image_thumbnail_stage_gb:g} GB, and at the end of the run)")
+        self._stage.recover()
+
+    def _stage_upkeep(self):
+        """After a batch: start a move when the stage is due; wait while moves fall far behind."""
+        stage = self._stage
+        if stage is None:
+            return
+        if stage.due() and stage.start_move():
+            return
+        if stage.backlogged():
+            print(f"[{_now()}] ⏸️ Waiting for the thumbnail move to catch up "
+                  f"({stage.bytes / 1024 ** 3:.1f} GB staged since it started)...")
+            while not stage.wait(1):
+                if shutdown_event.is_set():
+                    return
 
     # ── batches ───────────────────────────────
     def run_batch(self):
@@ -222,6 +299,8 @@ class ImageWork:
                 raise
             except Exception as e:
                 print(f"⚠️ Could not check for stale gallery claims: {e}")
+            self._open_todo()
+            self._open_stage()
         if self.units is None and not self._jumps:
             print("🖼️ Looking for images needing "
                   + " and ".join(n for n, on in (("a phash", self.want_phash), ("a thumbnail", self.thumb_root)) if on)
@@ -239,6 +318,7 @@ class ImageWork:
             return False
         self._process(found)
         self._jump_if_crowded()
+        self._stage_upkeep()
         return True
 
     def _jump_if_crowded(self):
@@ -259,6 +339,10 @@ class ImageWork:
         for kind, key, jobs in found:
             if shutdown_event.is_set():
                 break
+            if kind == "gallery" and self._stage is not None and self._stage.holds(key):
+                continue                         # ours, waiting in the thumbnail stage
+            if kind == "gallery" and self._todo is not None and self._todo.is_done(key):
+                continue                         # another node made its thumbnails meanwhile
             if kind == "gallery":
                 try:
                     if not claim_gallery(key):
@@ -313,11 +397,14 @@ class ImageWork:
                         self._say(f"[{_now()}] ▶️ {unit.label()}"
                                   + (f" ({unit.where()})" if unit.kind == "gallery" else "")
                                   + f": {len(unit.jobs)} image file(s)")
+                    payload = job_payload(job)
+                    if self._stage is not None and payload["thumb_path"]:
+                        payload["thumb_path"] = self._stage.local_path(payload["thumb_path"])
                     try:
-                        future = self._pool().submit(image_hash.process_image, job_payload(job))
+                        future = self._pool().submit(image_hash.process_image, payload)
                     except BrokenProcessPool:
                         self._executor = None      # a worker died since the last submit: new workers
-                        future = self._pool().submit(image_hash.process_image, job_payload(job))
+                        future = self._pool().submit(image_hash.process_image, payload)
                     running[future] = (unit, job)
                     in_use += self._slots(job)
                 done, _ = wait_futures(list(running), timeout=0.5, return_when=FIRST_COMPLETED)
@@ -338,7 +425,9 @@ class ImageWork:
                 print("🛑 Stopping image work...")
                 for future in running:
                     future.cancel()
-                self.close()
+                # Only the workers: the thumbnail stage must still take these units below;
+                # the run's close() moves it
+                self._stop_pool()
             # Store what was done and release every claim, also after a shutdown
             for unit in units:
                 if not unit.finished:
@@ -450,22 +539,67 @@ class ImageWork:
                 failed += 1
             else:
                 image_stats.record_success(r.get("seconds"))
+        timing = self._timing_note(unit) if config.image_timings else ""
+        staged = []
+        if self._stage is not None:
+            # "exists": already in the stage (a run cut short before recording its gallery)
+            for r in unit.results:
+                path = jobs.get(r["file_id"], {}).get("thumb_path")
+                if path and (r.get("thumb") == "written" or (r.get("thumb") == "exists"
+                                                             and os.path.exists(self._stage.local_path(path)))):
+                    staged.append(path)
         stored = True
-        try:
-            set_phashes(phashes)
-        except ffmpeg_utils.ShutdownRequested:
-            stored = False
-        except Exception as e:
-            stored = False
-            self._say(f"[{_now()}] ❌ {unit.label()}: could not store {len(phashes)} phash(es): {e}")
+        if self._stage is not None and staged:
+            # With phashes: they are stored, and the gallery released, once the thumbnails
+            # are on the share. Thumbnails only: nothing waits, the gallery is released now.
+            hold = self.want_phash
+            try:
+                self._stage.add(unit.kind if hold else "thumbs", unit.key, phashes,
+                                [self._stage.relative(p) for p in staged])
+            except OSError as e:
+                stored, hold = False, False
+                self._say(f"[{_now()}] ❌ {unit.label()}: could not record it in the thumbnail stage: {e}")
+            if not hold and unit.kind == "gallery":
+                release_gallery(unit.key)
+        else:
+            staged = []
+            try:
+                set_phashes(phashes)
+            except ffmpeg_utils.ShutdownRequested:
+                stored = False
+            except Exception as e:
+                stored = False
+                self._say(f"[{_now()}] ❌ {unit.label()}: could not store {len(phashes)} phash(es): {e}")
+            if unit.kind == "gallery":
+                release_gallery(unit.key)
         tag_images_error(failures)
-        if unit.kind == "gallery":
-            release_gallery(unit.key)
+        if self._todo is not None and not unit.remaining and stored:
+            try:
+                if unit.kind == "gallery":
+                    self._todo.mark_done(gallery=unit.key)
+                else:
+                    self._todo.mark_done(image_ids=[j["image_id"] for j in unit.jobs])
+            except OSError as e:
+                self._say(f"[{_now()}] ⚠️ Could not record {unit.label()} as done in the to-do list: {e}")
         for image_id, _, message in failures:
             self._say(f"[{_now()}] ❌ Image {image_id}: {message}")
         elapsed = time.monotonic() - unit.started if unit.started is not None else 0.0
         not_done = unit.remaining
         self._say(f"[{_now()}] ✅ {unit.label()}: {len(phashes) if stored else 0} phash(es), {thumbs} thumbnail(s)"
+              + (" staged" if staged else "")
               + (f", {failed} failed" if failed else "")
               + (f", {not_done} not started" if not_done else "")
-              + f" in {elapsed:.1f}s")
+              + f" in {elapsed:.1f}s" + timing)
+
+    @staticmethod
+    def _timing_note(unit):
+        """image_timings: average ms per image for each step in the workers, e.g. ' | ms/img: read 12, phash 80'."""
+        sums, counts = {}, {}
+        for r in unit.results:
+            for step, seconds in (r.get("times") or {}).items():
+                sums[step] = sums.get(step, 0.0) + seconds
+                counts[step] = counts.get(step, 0) + 1
+        if not sums:
+            return ""
+        return " | ms/img: " + ", ".join(f"{step} {sums[step] / counts[step] * 1000:.0f}"
+                                         for step in ("read", "phash", "thumb", "write") if step in sums)

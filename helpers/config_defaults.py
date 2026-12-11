@@ -72,6 +72,15 @@ DEFAULTS = {
     "image_fast_decode": False,          # JPEG phash from a 1/8-size decode: much faster, ~10% differ by 2-4 bits
     "image_phash_backend": "auto",       # "auto" (Go helper if it runs here), "go" or "python"
     "image_phash_go_binary": r".\bin\imagephash-windows.exe" if _WINDOWS else "./bin/imagephash-linux",
+    "image_thumbnail_stage": False,      # write thumbnails locally, move them to the share in folder order
+    "image_thumbnail_stage_path": None,  # the local stage folder; None = thumbnail-stage/ in the project folder
+    "image_thumbnail_stage_gb": 20,      # move when this much is staged...
+    "image_thumbnail_stage_minutes": 60, # ...or when the oldest staged gallery is this old
+    "image_thumbnail_move_threads": 8,   # folders moved at the same time
+    "image_thumbnail_todo": True,        # thumbnail-only runs take their work from the to-do list when there is one
+    "image_thumbnail_todo_path": None,   # the to-do list; None = thumbnail-todo/ beside image_thumbnail_path
+    "image_thumbnail_sweep_threads": 16, # --find-missing-thumbnails: folders listed at the same time
+    "image_timings": False,              # add average ms per image for each step to each gallery's log line
     "image_thumbnail_min_free_gb": 20,   # stop thumbnails for the run below this much free space (0 = no check)
 }
 

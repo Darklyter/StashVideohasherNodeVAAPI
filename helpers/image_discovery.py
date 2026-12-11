@@ -34,7 +34,7 @@ from helpers.paths import is_excluded, matches_path_filter, path_filter_regex, p
 from helpers.stash_utils import and_criteria, stash, media_error_tag
 
 PAGE_SIZE = 1000
-mode = None         # how the current pass finds work: "sql", "scan" or "filter" (set when it starts)
+mode = None         # how the current pass finds work: "sql", "scan", "todo" or "filter" (set when it starts)
 
 SQL_PAGE_SIZE = 5000 # image ids per querySQL call: ~35 galleries to shuffle, ~1 s
 FETCH_SIZE = 200     # images fetched per findImages call in sql discovery
@@ -187,6 +187,18 @@ def iter_image_pages(start_id, page_size=PAGE_SIZE, base=None):
                 break
 
 
+# The thumbnail stage (image_thumbnail_stage) sets this: an image that needs a phash
+# gets a thumbnail job without checking the share for its thumbnail first. On a large
+# NAS that check reads a cold folder (one random folder per image, ~100 ms under load);
+# the stage's move skips thumbnails that are already there, in folder order.
+skip_thumbnail_check = False
+
+# A thumbnail-only run with a to-do list (helpers/thumb_todo.py) sets this to its
+# Todo: images get a thumbnail job when they are on the list, without a check of the
+# share, and work units come from the list.
+thumbnail_todo = None
+
+
 def image_jobs(image, want_phash, thumb_root):
     """
     The work one image needs, as a list of jobs (one per image file that needs
@@ -210,7 +222,10 @@ def image_jobs(image, want_phash, thumb_root):
         if (index == 0 and thumb_root and md5 and str(media_error_tag()) not in tags
                 and wants_thumbnail(f.get("width"), f.get("height"), f.get("format"))):
             candidate = thumbnail_path(thumb_root, md5)
-            if not os.path.exists(candidate):
+            if thumbnail_todo is not None:
+                if str(image["id"]) in thumbnail_todo:
+                    thumb = candidate
+            elif (phash and skip_thumbnail_check) or not os.path.exists(candidate):
                 thumb = candidate
         if phash or thumb:
             jobs.append({
@@ -244,6 +259,15 @@ def iter_work_units(want_phash, thumb_root, start_id=None, page_size=None):
     if path_filters():
         mode = "filter"
         yield from _filtered_units(want_phash, thumb_root, page_size or PAGE_SIZE)
+        return
+    if thumbnail_todo is not None and not want_phash:
+        mode = "todo"
+        seen = set()
+        fetch = lambda ids: _find_images(image_filter(), {"per_page": -1, "sort": "id", "direction": "ASC"}, ids=ids)
+        yield from _units_from_pages(
+            thumbnail_todo.pages(start_id or thumbnail_todo.random_start(), seen, fetch,
+                                 page_size or SQL_PAGE_SIZE, FETCH_SIZE, _check_shutdown),
+            want_phash, thumb_root, seen=seen)
         return
     top = max_image_id()
     if not top:

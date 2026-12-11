@@ -57,14 +57,21 @@ def apply_cli_args(args):
             sys.exit(1)
     if args.batch_sleep is not None:
         config.batch_sleep = max(0, args.batch_sleep)
-    if args.generate_image_phash:
-        config.generate_image_phash = True
-    if args.generate_image_thumbnails:
-        config.generate_image_thumbnails = True
+    if args.generate_image_phash is not None:
+        config.generate_image_phash = args.generate_image_phash
+    if args.generate_image_thumbnails is not None:
+        config.generate_image_thumbnails = args.generate_image_thumbnails
     if args.image_order:
         config.image_order = args.image_order
+    if args.image_timings:
+        config.image_timings = True
+    if args.image_thumbnail_stage is not None:
+        config.image_thumbnail_stage = args.image_thumbnail_stage
     for flag, value, target in (("--image-batch-size", args.image_batch_size, "image_batch_size"),
-                                ("--image-workers", args.image_workers, "image_workers")):
+                                ("--image-workers", args.image_workers, "image_workers"),
+                                ("--image-thumbnail-stage-gb", args.image_thumbnail_stage_gb, "image_thumbnail_stage_gb"),
+                                ("--image-thumbnail-stage-minutes", args.image_thumbnail_stage_minutes,
+                                 "image_thumbnail_stage_minutes")):
         if value is not None:
             if value < 1:
                 print(f"❌ {flag} must be at least 1 (got {value})")
@@ -542,6 +549,21 @@ def _stash_command(command):
         return 1
 
 
+def _find_missing_thumbnails_command():
+    from helpers import thumb_todo
+    from helpers.image_processor import stage_path
+    thumb_root = getattr(config, "image_thumbnail_path", None)
+    if not thumb_root or not os.path.isdir(thumb_root):
+        print(f"❌ --find-missing-thumbnails: the thumbnail folder {thumb_root} is not there")
+        return 1
+    try:
+        thumb_todo.sweep(thumb_root, stage_path(), threads=config.image_thumbnail_sweep_threads)
+    except ShutdownRequested:
+        print("🛑 Stopped. Run --find-missing-thumbnails again to go on where it stopped.")
+        return 130
+    return 0
+
+
 def _clear_error_tags_command():
     print("🏷️  Fetching scenes with error tags...")
     error_scenes = get_error_scenes()
@@ -764,6 +786,8 @@ Standalone modes — generate missing media without reprocessing scenes:
 Images — phash and/or 640 px thumbnails (generate_image_phash / generate_image_thumbnails):
   python %(prog)s --images --generate-image-phash --generate-image-thumbnails
   python %(prog)s --image-order after          # normal run: images once no scenes are left
+  python %(prog)s --find-missing-thumbnails     # list the images that lack a thumbnail, then:
+  python %(prog)s --images --no-generate-image-phash --generate-image-thumbnails --image-thumbnail-stage
 
 Other useful options:
   python %(prog)s --filemask "JoonMali*" --once --verbose
@@ -812,11 +836,23 @@ Other useful options:
     # Images
     image_opts = parser.add_argument_group('Images', 'Image phash and thumbnails (normal runs include them when enabled)')
     image_opts.add_argument("--images", action="store_true", help="Process images only (no scenes): phash and/or thumbnails as enabled")
-    image_opts.add_argument("--generate-image-phash", action="store_true", help="Generate image phashes (overrides config.generate_image_phash)")
-    image_opts.add_argument("--generate-image-thumbnails", action="store_true", help="Generate 640 px image thumbnails (overrides config.generate_image_thumbnails)")
+    image_opts.add_argument("--generate-image-phash", action=argparse.BooleanOptionalAction, default=None,
+                            help="Generate image phashes, or not with --no-... (overrides config.generate_image_phash)")
+    image_opts.add_argument("--find-missing-thumbnails", action="store_true",
+                            help="Make the thumbnail to-do list: which images lack a thumbnail, one listing per "
+                                 "thumbnail folder. Thumbnail-only runs (--no-generate-image-phash) then work from it")
+    image_opts.add_argument("--generate-image-thumbnails", action=argparse.BooleanOptionalAction, default=None,
+                            help="Generate 640 px image thumbnails, or not with --no-... (overrides config.generate_image_thumbnails)")
     image_opts.add_argument("--image-order", choices=["alternate", "after"], help="Normal runs: an image batch after every scene batch (alternate), or images once no scenes are left (after)")
     image_opts.add_argument("--image-batch-size", type=int, help="Galleries per image batch (default: 20)")
     image_opts.add_argument("--image-workers", type=int, help="Image worker processes (default: CPU cores - 1, limited by memory)")
+    image_opts.add_argument("--image-thumbnail-stage", action=argparse.BooleanOptionalAction, default=None,
+                            help="Write thumbnails to a local stage and move them to the share in folder order")
+    image_opts.add_argument("--image-thumbnail-stage-gb", type=int, help="Move staged thumbnails at this many GB (default: 20)")
+    image_opts.add_argument("--image-thumbnail-stage-minutes", type=int,
+                            help="...or when the oldest staged gallery is this many minutes old (default: 60)")
+    image_opts.add_argument("--image-timings", action="store_true",
+                            help="Show each gallery's average ms per image for reading, phash, thumbnail and writing")
 
     # Marker options
     markers = parser.add_argument_group('Marker Generation Options')
@@ -951,6 +987,9 @@ def _run(args):
 
     if args.clear_hashing_tags:
         return _stash_command(_clear_hashing_tags_command)
+
+    if args.find_missing_thumbnails:
+        return _stash_command(_find_missing_thumbnails_command)
 
     # A dry run skips the health check, but wrong tag ids would still make every
     # claim fail, so check them in any case

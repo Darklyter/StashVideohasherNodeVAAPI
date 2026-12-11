@@ -654,6 +654,22 @@ def release_gallery(gallery_id):
     except Exception as e:
         print(f"⚠️ Could not release gallery {gallery_id}: {e} (stale claims are recovered automatically)")
 
+RELEASE_CHUNK = 500      # galleries per release request
+
+def release_galleries(gallery_ids):
+    """Release many gallery claims in bulk (the thumbnail stage). Never raises, like release_gallery."""
+    ids = [str(g) for g in gallery_ids]
+    for gallery_id in ids:
+        _drop_claim(GALLERY_KEY + gallery_id)
+    if config.dry_run or not ids:
+        return
+    for start in range(0, len(ids), RELEASE_CHUNK):
+        part = ids[start:start + RELEASE_CHUNK]
+        try:
+            bulk_tag("gallery", part, config.hashing_tag, "REMOVE")
+        except Exception as e:
+            print(f"⚠️ Could not release {len(part)} galleries: {e} (stale claims are recovered automatically)")
+
 def set_phashes(pairs):
     """Store phashes [(file_id, hex), ...], PHASH_WRITE_CHUNK files per request."""
     if not pairs:

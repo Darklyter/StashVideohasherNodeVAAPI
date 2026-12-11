@@ -22,7 +22,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
 from helpers import config_defaults  # noqa: F401  (fills in the image settings)
-from helpers import ffmpeg_utils, image_discovery, image_hash, image_processor, phash_generator, stash_utils
+from helpers import (ffmpeg_utils, image_discovery, image_hash, image_processor, phash_generator, stash_utils,
+                     thumb_stage, thumb_todo)
 from helpers.statistics import image_stats
 
 
@@ -588,6 +589,84 @@ class TestImageWork(unittest.TestCase):
         self.assertIn("▶️ Gallery 7 (set.zip): 2 image file(s)", self.out.getvalue())
         self.assertIn("✅ Gallery 7:", self.out.getvalue())
 
+    def test_thumbnail_stage_holds_phashes_and_claim_until_the_move(self):
+        stage_dir = os.path.join(self.dir, "stage")
+        with patch.object(config, "image_thumbnail_stage", True), \
+             patch.object(config, "image_thumbnail_stage_path", stage_dir), \
+             patch.object(image_processor, "release_galleries") as released, \
+             patch.object(image_processor, "set_phashes") as moved_store:
+            import contextlib
+            self.out = io.StringIO()
+            work = image_processor.ImageWork(executor_factory=lambda n: ThreadPoolExecutor(n))
+            with patch.object(image_discovery, "max_image_id", return_value=2), \
+                 patch.object(image_discovery, "_find_images",
+                              side_effect=lambda f, ff: self.images if ("galleries" in f or f["id"]["modifier"] == "GREATER_THAN") else []), \
+                 patch.object(image_processor, "claim_gallery", return_value=True), \
+                 patch.object(image_processor, "release_gallery") as release, \
+                 patch.object(image_processor, "tag_images_error"), \
+                 patch("builtins.print", side_effect=lambda *a, **k: self.out.write(" ".join(map(str, a)) + "\n")), \
+                 contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(io.StringIO()), \
+                 patch("random.randint", return_value=1):
+                self.assertTrue(work.run_batch())
+                thumb = image_hash.thumbnail_path(config.image_thumbnail_path, "aa" * 16)
+                self.assertFalse(os.path.exists(thumb))                 # staged, not on the share yet
+                self.assertTrue(os.path.exists(work._stage.local_path(thumb)))
+                moved_store.assert_not_called()                          # phash waits for the thumbnail
+                release.assert_not_called()                              # the gallery stays claimed
+                self.assertTrue(work._stage.holds("7"))
+                self.assertIn("1 thumbnail(s) staged", self.out.getvalue())
+                work.close()                                             # end of run: everything is moved
+            self.assertEqual(Image.open(thumb).size, (640, 512))
+            (pairs,), _ = moved_store.call_args
+            self.assertEqual(pairs, [("f1", image_hash.phash_image(self.jpeg))])
+            released.assert_called_once_with(["7"])
+            self.assertFalse(image_discovery.skip_thumbnail_check)
+            self.assertEqual(os.listdir(os.path.join(stage_dir, "thumbnails")), ["aa"])
+            self.assertEqual(sorted(os.listdir(stage_dir)), [".lock", "thumbnails"])   # journals gone
+            self.assertIn("📤 Moved 1 thumbnail(s)", self.out.getvalue())
+
+    def test_interrupted_batch_still_goes_through_the_stage(self):
+        """Ctrl+C mid-batch: the unfinished gallery is recorded in the stage, not stored with its thumbnail left behind."""
+        import contextlib
+        stage_dir = os.path.join(self.dir, "stage")
+        self.out = io.StringIO()
+        real_finish, real_result = image_processor.ImageWork._finish, image_processor.ImageWork._result
+        calls = []
+
+        def finish(work, unit):
+            calls.append((work._stage is not None, unit.remaining))   # the stage must still be open
+            return real_finish(work, unit)
+
+        def result(work, future, job):
+            ffmpeg_utils.shutdown_event.set()            # Ctrl+C after the first image: the second never starts
+            return real_result(work, future, job)
+        with patch.object(config, "image_thumbnail_stage", True), \
+             patch.object(config, "image_thumbnail_stage_path", stage_dir), \
+             patch.object(config, "image_workers", 1), \
+             patch.object(image_processor.ImageWork, "_finish", autospec=True, side_effect=finish), \
+             patch.object(image_processor.ImageWork, "_result", autospec=True, side_effect=result), \
+             patch.object(image_processor, "release_galleries") as released, \
+             patch.object(image_processor, "set_phashes") as stored, \
+             patch.object(image_discovery, "max_image_id", return_value=2), \
+             patch.object(image_discovery, "_find_images",
+                          side_effect=lambda f, ff: self.images if ("galleries" in f or f["id"]["modifier"] == "GREATER_THAN") else []), \
+             patch.object(image_processor, "claim_gallery", return_value=True), \
+             patch.object(image_processor, "release_gallery") as release, \
+             patch.object(image_processor, "tag_images_error"), \
+             patch("builtins.print", side_effect=lambda *a, **k: self.out.write(" ".join(map(str, a)) + "\n")), \
+             contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(io.StringIO()), \
+             patch("random.randint", return_value=1):
+            work = image_processor.ImageWork(executor_factory=lambda n: ThreadPoolExecutor(n))
+            work.run_batch()
+            self.assertEqual(calls, [(True, 1)])          # finished on the shutdown path, one image not done
+            stored.assert_not_called()                   # nothing stored before its thumbnail is moved
+            release.assert_not_called()
+            work.close()                                 # the run's end: the move, then the phashes
+        (pairs,), _ = stored.call_args
+        self.assertEqual(pairs, [("f1", image_hash.phash_image(self.jpeg))])
+        released.assert_called_once_with(["7"])
+        self.assertTrue(os.path.exists(image_hash.thumbnail_path(config.image_thumbnail_path, "aa" * 16)))
+
     def test_verbose_shows_a_progress_bar_and_keeps_the_gallery_lines(self):
         with patch("tqdm.tqdm.update", autospec=True, side_effect=lambda bar, n=1: setattr(bar, "n", bar.n + n)) as update:
             self._run(lambda n: ThreadPoolExecutor(n), verbose=True)
@@ -701,6 +780,283 @@ class TestImageWork(unittest.TestCase):
         self.assertEqual(payload["zip_path"], os.path.join(self.dir, "g", "set.zip"))
         self.assertEqual(payload["member"], "sub/x.jpg")
         self.assertIsNone(payload["file_path"])
+
+
+class TestThumbStage(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.share = os.path.join(self.dir, "share")
+        self.stored, self.released = [], []
+        self.stage = self._open()
+        self.addCleanup(self.stage.close)
+
+    def _open(self, store=None):
+        return thumb_stage.ThumbStage(os.path.join(self.dir, "stage"), self.share, 1, 60, 4,
+                                      store=store or self.stored.extend, release=self.released.extend)
+
+    def _thumb(self, md5, data=b"jpeg"):
+        """A worker's staged thumbnail; returns its path on the share."""
+        path = image_hash.thumbnail_path(self.share, md5)
+        image_hash.write_atomic(self.stage.local_path(path), data)
+        return path
+
+    def test_move_puts_thumbnails_on_the_share_then_stores_and_releases(self):
+        a, b = self._thumb("ab" * 16), self._thumb("cd" * 16)
+        self.stage.add("gallery", 7, [("f1", "aaa")], [self.stage.relative(a)])
+        self.stage.add("loose", "/x", [("f2", "bbb")], [self.stage.relative(b)])
+        self.assertTrue(self.stage.holds("7"))
+        self.assertTrue(self.stage.start_move())
+        self.assertTrue(self.stage.wait(10))
+        for p in (a, b):
+            with open(p, "rb") as f:
+                self.assertEqual(f.read(), b"jpeg")
+            self.assertFalse(os.path.exists(self.stage.local_path(p)))
+        self.assertEqual(sorted(self.stored), [("f1", "aaa"), ("f2", "bbb")])
+        self.assertEqual(self.released, ["7"])
+        self.assertFalse(self.stage.holds("7"))
+        self.assertEqual(glob_journals(self.stage.root), [])
+
+    def test_thumbnail_already_on_the_share_is_kept(self):
+        a = self._thumb("ab" * 16, b"new")
+        image_hash.write_atomic(a, b"old")
+        self.stage.add("gallery", 7, [("f1", "aaa")], [self.stage.relative(a)])
+        self.stage.recover()
+        with open(a, "rb") as f:
+            self.assertEqual(f.read(), b"old")
+        self.assertEqual(self.stored, [("f1", "aaa")])
+
+    def test_phash_waits_when_its_thumbnail_cannot_be_moved(self):
+        a, b = self._thumb("ab" * 16), self._thumb("cd" * 16)
+        self.stage.add("gallery", 7, [("f1", "aaa")], [self.stage.relative(a)])
+        self.stage.add("gallery", 8, [("f2", "bbb")], [self.stage.relative(b)])
+        real = thumb_stage.write_atomic
+        with patch.object(thumb_stage, "write_atomic",
+                          side_effect=lambda p, d: (_ for _ in ()).throw(OSError("share gone")) if "cdcd" in p else real(p, d)):
+            self.stage.recover(say=lambda m: None)
+        self.assertEqual(self.stored, [("f1", "aaa")])
+        self.assertEqual(self.released, ["7"])
+        self.assertTrue(self.stage.holds("8"))                    # still claimed, waiting for the next move
+        self.stage.recover(say=lambda m: None)
+        self.assertEqual(self.stored, [("f1", "aaa"), ("f2", "bbb")])
+        self.assertEqual(self.released, ["7", "8"])
+
+    def test_phashes_kept_when_stash_is_down(self):
+        a = self._thumb("ab" * 16)
+        self.stage.add("gallery", 7, [("f1", "aaa")], [self.stage.relative(a)])
+        with patch.object(self.stage, "_store", side_effect=RuntimeError("Stash down")):
+            self.stage.recover(say=lambda m: None)
+        self.assertTrue(os.path.exists(a))                       # the thumbnail is on the share...
+        self.assertEqual(self.released, [])                      # ...but the gallery waits for its phash
+        self.stage.recover(say=lambda m: None)
+        self.assertEqual(self.stored, [("f1", "aaa")])
+        self.assertEqual(self.released, ["7"])
+
+    def test_a_move_cut_short_is_finished_at_the_next_start(self):
+        a, b = self._thumb("ab" * 16), self._thumb("cd" * 16)
+        self.stage.add("gallery", 7, [("f1", "aaa")], [self.stage.relative(a), self.stage.relative(b)])
+        moving = self.stage._rotate()                            # the move started...
+        image_hash.write_atomic(a, b"jpeg"); os.remove(self.stage.local_path(a))   # ...one file was moved, then a crash
+        self.stage.close()
+        stage = self._open()
+        self.addCleanup(stage.close)
+        self.assertTrue(stage.holds("7"))
+        stage.recover(say=lambda m: None)
+        self.assertTrue(os.path.exists(b))
+        self.assertEqual(self.stored, [("f1", "aaa")])
+        self.assertFalse(os.path.exists(moving))
+
+    def test_no_age_limit_when_minutes_is_zero(self):
+        import time
+        stage = thumb_stage.ThumbStage.__new__(thumb_stage.ThumbStage)
+        stage.bytes, stage.oldest, stage.max_bytes, stage.max_seconds = 10, time.time() - 99999, 100, 0
+        self.assertFalse(stage.due())
+
+    def test_due_by_size_or_age(self):
+        import time
+        self.assertFalse(self.stage.due())
+        a = self._thumb("ab" * 16)
+        self.stage.add("gallery", 7, [], [self.stage.relative(a)])
+        self.assertFalse(self.stage.due())
+        self.assertTrue(self.stage.due(now=time.time() + 3601))
+        self.stage.bytes = 2 * 1024 ** 3
+        self.assertTrue(self.stage.due())
+
+    def test_a_line_cut_short_by_a_crash_is_ignored(self):
+        a = self._thumb("ab" * 16)
+        self.stage.add("gallery", 7, [("f1", "aaa")], [self.stage.relative(a)])
+        with open(os.path.join(self.stage.root, thumb_stage.PENDING), "a") as f:
+            f.write('{"t": 1, "kind": "gall')
+        self.stage.recover(say=lambda m: None)
+        self.assertEqual(self.stored, [("f1", "aaa")])
+
+    @unittest.skipUnless(os.name == "posix", "flock")
+    def test_one_process_per_stage(self):
+        with self.assertRaises(RuntimeError):
+            self._open()
+
+    def test_discovery_skips_the_share_check_only_for_images_that_need_a_phash(self):
+        root = os.path.join(self.dir, "thumbs")
+        image = _image(1, "/g/a.jpg", w=2000, h=1500)
+        done = _image(2, "/g/b.jpg", phash="ff", w=2000, h=1500, md5="cd" * 16)
+        for md5 in ("ab" * 16, "cd" * 16):
+            image_hash.write_atomic(image_hash.thumbnail_path(root, md5), b"x")
+        with patch.object(config, "hashing_error_tag", 102), patch.object(config, "media_error_tag", 103), \
+             patch.object(config, "image_paths", []):
+            self.assertIsNone(image_discovery.image_jobs(image, True, root)[0]["thumb_path"])
+            with patch.object(image_discovery, "skip_thumbnail_check", True):
+                self.assertIsNotNone(image_discovery.image_jobs(image, True, root)[0]["thumb_path"])
+                self.assertEqual(image_discovery.image_jobs(done, True, root), [])   # thumbnail-only: still checked
+
+
+class TestThumbTodo(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.thumbs = os.path.join(self.dir, "generated", "thumbnails")
+        os.makedirs(self.thumbs)
+        ffmpeg_utils.shutdown_event.clear()
+        self.addCleanup(ffmpeg_utils.shutdown_event.clear)
+        p = patch.object(config, "image_thumbnail_todo_path", None, create=True)
+        p.start(); self.addCleanup(p.stop)
+        # id, md5, w, h, format, gallery, has media error
+        self.rows = [
+            [1, "ab" + "0" * 30, 2000, 1500, "jpeg", 7, 0],      # missing
+            [2, "ab" + "1" * 30, 2000, 1500, "jpeg", 7, 0],      # thumbnail exists
+            [3, "cd" + "2" * 30, 500, 400, "jpeg", 8, 0],        # small: no thumbnail wanted
+            [4, "cd" + "3" * 30, 2000, 1500, "gif", 8, 0],       # GIF: none
+            [5, "cd" + "4" * 30, 2000, 1500, "jpeg", 8, 1],      # media error tag
+            [6, "ef" + "5" * 30, 2000, 1500, "png", None, 0],    # missing, in no gallery
+        ]
+        image_hash.write_atomic(image_hash.thumbnail_path(self.thumbs, "ab" + "1" * 30), b"x")
+
+    def _query(self, page=2):
+        calls = []
+        def query(sql, args):
+            calls.append(args)
+            tag, cursor, limit = args
+            return [r for r in self.rows if r[0] > cursor][:min(limit, page)]
+        return query, calls
+
+    def _sweep(self, **kw):
+        query, calls = self._query()
+        with patch.object(thumb_todo, "SQL_PAGE", 2):
+            total = thumb_todo.sweep(self.thumbs, os.path.join(self.dir, "work"), threads=4,
+                                     query_sql=query, media_error_tag=103, say=lambda m: None, **kw)
+        return total, calls
+
+    def test_sweep_lists_only_missing_thumbnails(self):
+        total, calls = self._sweep()
+        self.assertEqual(total, 2)
+        out = thumb_todo.todo_dir(self.thumbs)
+        self.assertEqual(out, os.path.join(self.dir, "generated", "thumbnail-todo"))
+        with open(os.path.join(out, "ab.tsv")) as f:
+            self.assertEqual(f.read(), "1\t7\n")
+        with open(os.path.join(out, "ef.tsv")) as f:
+            self.assertEqual(f.read(), "6\t\n")
+        self.assertEqual(os.path.getsize(os.path.join(out, "cd.tsv")), 0)
+        self.assertTrue(thumb_todo.Todo.available(out))
+        self.assertEqual([c[1] for c in calls], [0, 2, 4, 6])               # id-order pages
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "work", "thumbnail-sweep")))
+
+    def test_sweep_goes_on_where_it_stopped(self):
+        out = thumb_todo.todo_dir(self.thumbs)
+        os.makedirs(out)
+        with open(os.path.join(out, "ab.tsv"), "w") as f:
+            f.write("99\t9\n")                                   # listed before the stop
+        total, _ = self._sweep()
+        with open(os.path.join(out, "ab.tsv")) as f:
+            self.assertEqual(f.read(), "99\t9\n")
+        self.assertEqual(total, 2)                                 # 99 + image 6
+
+    def test_a_new_sweep_replaces_a_complete_list(self):
+        self._sweep()
+        out = thumb_todo.todo_dir(self.thumbs)
+        with open(os.path.join(out, "done-x.txt"), "w") as f:
+            f.write("g7\n")
+        self._sweep()
+        self.assertFalse(os.path.exists(os.path.join(out, "done-x.txt")))
+
+    def test_todo_pages_skip_galleries_other_nodes_did(self):
+        self._sweep()
+        self.rows.append([7, "ab" + "9" * 30, 2000, 1500, "jpeg", 9, 0])
+        out = thumb_todo.todo_dir(self.thumbs)
+        with open(os.path.join(out, "ab.tsv"), "a") as f:
+            f.write("7\t9\n8\t9\n")
+        todo = thumb_todo.Todo(out, host="me")
+        self.assertEqual(len(todo), 4)
+        self.assertIn(1, todo); self.assertIn("6", todo); self.assertNotIn(2, todo)
+        with open(os.path.join(out, "done-other.txt"), "w") as f:
+            f.write("g7\ng9")                                     # "g9" still being written
+        todo.refresh()
+        self.assertTrue(todo.is_done("7")); self.assertFalse(todo.is_done("9"))
+        fetched = []
+        pages = list(todo.pages(1, set(), lambda ids: (fetched.append(list(ids)), [{"id": str(i)} for i in ids])[1],
+                                page_size=10))
+        self.assertEqual(sorted(i for chunk in fetched for i in chunk), [6, 7, 8])   # gallery 7 skipped
+        with open(os.path.join(out, "done-other.txt"), "a") as f:
+            f.write("\n")
+        todo.refresh()
+        self.assertTrue(todo.is_done("9"))
+        todo.mark_done(image_ids=["6"])
+        self.assertEqual(todo.remaining(), 0)
+        with open(os.path.join(out, "done-me.txt")) as f:
+            self.assertEqual(f.read(), "i6\n")
+
+    def test_thumbnail_only_run_from_the_list(self):
+        self.rows = [[1, "aa" * 16, 1000, 800, "jpeg", 7, 0], [2, "bb" * 16, 1000, 800, "jpeg", 7, 0]]
+        work_dir = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, work_dir)
+        jpeg = _encode(_noise(1000, 800))
+        zip_stash = "/stash/g/set.zip"
+        os.makedirs(os.path.join(work_dir, "g"))
+        with zipfile.ZipFile(os.path.join(work_dir, "g", "set.zip"), "w") as zf:
+            zf.writestr("001.jpg", jpeg); zf.writestr("002.jpg", jpeg)
+        images = [_image(1, zip_stash + "/001.jpg", phash="ff", md5="aa" * 16, galleries=[7], zip_path=zip_stash),
+                  _image(2, zip_stash + "/002.jpg", phash="ff", md5="bb" * 16, galleries=[7], zip_path=zip_stash)]
+        # image 2's thumbnail is on the share: not on the list, and its job is skipped
+        image_hash.write_atomic(image_hash.thumbnail_path(self.thumbs, "bb" * 16), b"old")
+        self._sweep()
+        out = io.StringIO()
+        import contextlib
+        image_hash._zip_cache.close()
+        settings = dict(generate_image_phash=False, generate_image_thumbnails=True, image_thumbnail_path=self.thumbs,
+                        image_batch_size=5, image_workers=2, dry_run=False, hashing_error_tag=102,
+                        media_error_tag=103, image_paths=[], excluded_paths=[],
+                        image_thumbnail_stage=True, image_thumbnail_stage_path=os.path.join(work_dir, "stage"),
+                        translations=[{"orig": "/stash/", "local": work_dir + "/"}])
+        with contextlib.ExitStack() as stack:
+            for name, value in settings.items():
+                stack.enter_context(patch.object(config, name, value))
+            stack.enter_context(patch.object(image_processor, "release_stale_gallery_claims", return_value=[]))
+            stack.enter_context(patch.object(image_discovery, "_find_images",
+                                             side_effect=lambda f, ff, ids=None: [i for i in images if ids is None or int(i["id"]) in ids]))
+            stack.enter_context(patch.object(image_processor, "claim_gallery", return_value=True))
+            release = stack.enter_context(patch.object(image_processor, "release_gallery"))
+            stored = stack.enter_context(patch.object(image_processor, "set_phashes"))
+            stack.enter_context(patch.object(image_processor, "tag_images_error"))
+            stack.enter_context(patch("builtins.print", side_effect=lambda *a, **k: out.write(" ".join(map(str, a)) + "\n")))
+            stack.enter_context(contextlib.redirect_stdout(out))
+            stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            work = image_processor.ImageWork(executor_factory=lambda n: ThreadPoolExecutor(n))
+            self.assertTrue(work.run_batch())
+            release.assert_called_once_with("7")                  # released at once: nothing waits
+            self.assertEqual(image_discovery.mode, "todo")
+            self.assertFalse(work.run_batch())                    # gallery 7 is done
+            work.close()
+        self.assertIn("📋 Thumbnail to-do list: 1 image(s), 1 not done yet", out.getvalue())
+        self.assertIn("1 thumbnail(s) staged", out.getvalue())
+        self.assertEqual(Image.open(image_hash.thumbnail_path(self.thumbs, "aa" * 16)).size, (640, 512))
+        with open(image_hash.thumbnail_path(self.thumbs, "bb" * 16), "rb") as f:
+            self.assertEqual(f.read(), b"old")
+        stored.assert_called_once_with([])                        # no phashes in a thumbnail-only run
+        with open(os.path.join(thumb_todo.todo_dir(self.thumbs), f"done-{__import__('socket').gethostname()}.txt")) as f:
+            self.assertEqual(f.read(), "g7\n")
+        self.assertIsNone(image_discovery.thumbnail_todo)
+
+
+def glob_journals(root):
+    import glob
+    return glob.glob(os.path.join(root, "*.jsonl"))
 
 
 @unittest.skipUnless(os.name == "posix", "parent watch is POSIX only")

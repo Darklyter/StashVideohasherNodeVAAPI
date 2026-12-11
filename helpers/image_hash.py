@@ -384,13 +384,21 @@ def _member_index(zf):
 
 
 class ZipCache:
-    """A few open zips per worker process, so one gallery's zip is opened once."""
+    """
+    A few open zips per worker process, so one gallery's zip is opened once.
+    Locked: a worker process runs one job at a time, but tests use a thread pool.
+    """
 
     def __init__(self, size=4):
         self.size = size
         self._open = {}       # path -> (ZipFile, index); insertion order = age
+        self._lock = threading.Lock()
 
     def read(self, zip_path, member):
+        with self._lock:
+            return self._read(zip_path, member)
+
+    def _read(self, zip_path, member):
         entry = self._open.pop(zip_path, None)
         if entry is None:
             zf = zipfile.ZipFile(zip_path)
@@ -406,9 +414,10 @@ class ZipCache:
         return zf.read(info)
 
     def close(self):
-        for zf, _ in self._open.values():
-            zf.close()
-        self._open.clear()
+        with self._lock:
+            for zf, _ in self._open.values():
+                zf.close()
+            self._open.clear()
 
 
 _zip_cache = ZipCache()
@@ -464,10 +473,12 @@ def process_image(job):
     'no-space': the disk (or quota) is full, which is not the image's fault.
     """
     start = time.monotonic()
+    times = {}               # seconds per step: read, phash, thumb (make), write (exists check + write)
     result = {"image_id": job["image_id"], "file_id": job["file_id"], "phash": None,
-              "phash_error": None, "thumb": None, "thumb_error": None}
+              "phash_error": None, "thumb": None, "thumb_error": None, "times": times}
     try:
         data = read_source(job.get("zip_path"), job.get("member"), job.get("file_path"))
+        times["read"] = time.monotonic() - start
     except Exception as e:
         message = f"could not read image: {type(e).__name__}: {e}"
         if job.get("phash"):
@@ -478,21 +489,31 @@ def process_image(job):
         return result
 
     if job.get("phash"):
+        step = time.monotonic()
         try:
             result["phash"] = phash_for_job(data, job)
         except Exception as e:
             result["phash_error"] = f"{type(e).__name__}: {e}"
+        times["phash"] = time.monotonic() - step
 
     path = job.get("thumb_path")
     if path:
         try:
-            if os.path.exists(path):
+            step = time.monotonic()
+            exists = os.path.exists(path)
+            times["write"] = time.monotonic() - step
+            if exists:
                 result["thumb"] = "exists"      # another node made it meanwhile
             elif job.get("dry_run"):
                 thumbnail_jpeg(data)
                 result["thumb"] = "dry-run"
             else:
-                write_atomic(path, thumbnail_jpeg(data))
+                step = time.monotonic()
+                jpeg = thumbnail_jpeg(data)
+                times["thumb"] = time.monotonic() - step
+                step = time.monotonic()
+                write_atomic(path, jpeg)
+                times["write"] += time.monotonic() - step
                 result["thumb"] = "written"
         except NotForThumbnail:
             result["thumb"] = "skipped"

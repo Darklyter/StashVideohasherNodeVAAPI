@@ -428,6 +428,15 @@ Files go to `{marker_path}/markers/{oshash}/{seconds}.{mp4,webp,jpg}`, where `{s
 | `image_batch_size` | `20` | Galleries per image batch |
 | `image_discovery` | `"auto"` | `"auto"` = when phashes are on, Stash's SQL query lists the images with no phash (seconds at any progress), else a scan; `"scan"` = read every image (slow once most are done, but also finds images missing only a thumbnail) |
 | `image_workers` | `None` | Worker processes; `None` = CPU cores − 1, at most one per 1.5 GB of available memory |
+| `image_thumbnail_stage` | `False` | Write thumbnails to a local stage and move them to the share in folder order (each folder read once for all its new thumbnails). With phashes on, a phash is stored only once its thumbnail is on the share |
+| `image_thumbnail_stage_path` | `None` | The local stage folder; `None` = `thumbnail-stage/` in the project |
+| `image_thumbnail_stage_gb` | `20` | Move when this much is staged |
+| `image_thumbnail_stage_minutes` | `60` | With phashes on, also move when the oldest staged gallery is this old |
+| `image_thumbnail_move_threads` | `8` | Folders moved at the same time |
+| `image_thumbnail_todo` | `True` | Thumbnail-only runs work from the to-do list (`--find-missing-thumbnails`) when there is one |
+| `image_thumbnail_todo_path` | `None` | The to-do list folder; `None` = `thumbnail-todo/` beside `image_thumbnail_path` |
+| `image_thumbnail_sweep_threads` | `16` | Folders listed at the same time by `--find-missing-thumbnails` |
+| `image_timings` | `False` | Add each gallery's average ms per image for reading, phash, thumbnail and writing to its log line (`--image-timings`) |
 | `image_phash_backend` | `"auto"` | `"auto"` = the Go helper where it runs (hashes identical to Stash's, about 3× faster), else Python; `"go"` or `"python"` to force one |
 | `image_phash_go_binary` | `./bin/imagephash-linux` | The Go helper (`.\bin\imagephash-windows.exe` on Windows) |
 | `image_fast_decode` | `False` | JPEG phash from a 1/8-size decode: much faster, about 1 in 10 hashes 2–4 bits off Stash's (`"python"` backend only) |
@@ -484,10 +493,15 @@ Standalone backfill (any scene missing the media)
 Images (normal runs include them when enabled)
   --images                  Images only: phash and/or thumbnails, as enabled
   --generate-image-phash    Force image phashes on
-  --generate-image-thumbnails  Force image thumbnails on
+  --[no-]generate-image-thumbnails  Force image thumbnails on (or off)
   --image-order {alternate,after}
   --image-batch-size N      Galleries per image batch (default: 20)
   --image-workers N         Image worker processes (default: CPU cores - 1, limited by memory)
+  --[no-]generate-image-phash  Force image phashes on (or off)
+  --[no-]image-thumbnail-stage Stage thumbnails locally and move them in folder order
+  --image-thumbnail-stage-gb N / --image-thumbnail-stage-minutes N  When to move
+  --find-missing-thumbnails  Make the thumbnail to-do list and exit
+  --image-timings           Show ms per image for each step in the gallery lines
 
 Hardware
   --vaapi / --novaapi       Force VAAPI on or off
